@@ -35,7 +35,11 @@ function loadConfig(env = process.env) {
             : false,
         logLevel: env.LOG_LEVEL || 'info',
         rateLimitWindowMs: parseInt(env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-        rateLimitMax: parseInt(env.RATE_LIMIT_MAX_REQUESTS, 10) || 100,
+        // Per-IP budget for every /api request. Reads are public and CDN-cached;
+        // 100 per 15 min was low enough that people sharing one IP (offices,
+        // campuses, carrier NAT) saw errors (frontend #24). Writes have their
+        // own, much stricter limiter (writeRateLimitMax).
+        rateLimitMax: parseInt(env.RATE_LIMIT_MAX_REQUESTS, 10) || 600,
         gaMeasurementId: env.GA_MEASUREMENT_ID || '',
         metricsAuthToken: env.METRICS_AUTH_TOKEN || '',
         compressionLevel: parseInt(env.COMPRESSION_LEVEL, 10) || 6,

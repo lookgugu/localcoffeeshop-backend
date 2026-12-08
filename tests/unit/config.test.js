@@ -121,3 +121,15 @@ describe('loadConfig — submissionsEnabled', () => {
         },
     );
 });
+
+describe('loadConfig — general /api rate limit', () => {
+    it('defaults to 600 requests per 15 minutes per IP (frontend #24)', () => {
+        const config = loadConfig({});
+        expect(config.rateLimitMax).toBe(600);
+        expect(config.rateLimitWindowMs).toBe(15 * 60 * 1000);
+    });
+
+    it('can be overridden with RATE_LIMIT_MAX_REQUESTS', () => {
+        expect(loadConfig({ RATE_LIMIT_MAX_REQUESTS: '250' }).rateLimitMax).toBe(250);
+    });
+});

@@ -134,7 +134,7 @@ See `docs/security/community-submissions.md` and `docs/adr/0002-submission-queue
 ## Security
 
 - **Rate Limiting**: 600 requests per 15 minutes per IP; writes additionally 10 per hour per IP
-- **Community submissions**: `POST`/`PUT /coffee-shops` queue proposals for review (202) and never modify published data; closed in production unless `SUBMISSIONS_ENABLED=true` — see `docs/security/community-submissions.md`
+- **Community submissions**: `POST`/`PUT /coffee-shops` queue proposals for review (202) and never modify published data; approved ones are published with `npm run publish:approved`, which writes a migration for a data PR; closed in production unless `SUBMISSIONS_ENABLED=true` — see `docs/security/community-submissions.md`
 - **CORS**: Configurable allowed origins
 - **CSP**: Content Security Policy headers
 - **Input Validation**: Parameterized queries, sanitized inputs

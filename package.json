@@ -12,6 +12,7 @@
     "migrate": "node scripts/migrate.js",
     "migrate:pg": "node scripts/migrate-postgres.js",
     "review": "node scripts/review-submissions.js",
+    "publish:approved": "node scripts/publish-approved.js",
     "import:coordinates": "node scripts/import-coordinates.js",
     "geocode:missing": "node scripts/geocode-missing.js",
     "backup": "node scripts/backup-database.js"

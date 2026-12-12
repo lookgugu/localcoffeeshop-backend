@@ -67,7 +67,7 @@ Done on 2026-11-23 (backend #19): cluster `lcs-queue`, database `localcoffeeshop
 | Confirmed reviewer/owner, cadence, retention and privacy policy | **Partly done**: reviewer and notification decided (see [Review process](#review-process)); backup reviewer, retention and the privacy-page line are still open |
 | Real App Platform `X-Forwarded-For` hop behaviour verified | **Done 2026-11-27**: two hops, not one; `trust proxy` now 2 (see "Proxy hops") |
 | Restore drill (backup and restore of the queue database) | **Done 2026-11-27**: point-in-time fork restored rows, audit and logins (see "Restore drill") |
-| Publication path | Still a separate, human-reviewed change (for example a data PR); not built |
+| Publication path | **Done** (#24): `npm run publish:approved` writes a migration that goes through a reviewed data PR (see [Publication](#publication)) |
 
 ### Review process
 
@@ -85,6 +85,32 @@ Decided by the project owner on 2026-11-23 (backend #21):
 | `SUBMISSION_NOTIFY_FROM` | Sender on a Resend-verified domain, e.g. `LocalCoffeeShop <submissions@mail.localcoffeeshop.co>` |
 | `SUBMISSION_NOTIFY_RESEND_API_KEY` | A dedicated **sending-only** Resend key, restricted to that domain. Never the waitlist key: there is no fallback. |
 | `SUBMISSION_NOTIFY_MAX_PER_HOUR` | 1–1000, default 20 |
+
+## Publication
+
+Approved submissions reach the directory only through a normal data PR (#24). `scripts/publish-approved.js` never writes to any database: it reads the queue and the directory, and writes one migration file.
+
+```bash
+# dry run: what would be published, held or skipped
+REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres
+# write migrations/<date>_NN_publish_community_submissions.sql
+REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres --write
+```
+
+1. Run it from a checkout of current `main` (it reads `data/coffee_shops.db` and `migrations/`). It connects as the reviewer login in a read-only session; never the app's `DATABASE_URL`.
+2. Read the plan. Each approved submission is **published**, **held** (with the reason) or **skipped**:
+   - *skipped*: already published by an earlier migration, already listed with the same name and address, or an update the shop already matches.
+   - *held*: content differs from what was approved; unknown state; text that cannot go into a migration (control characters, or `-- migration:`, which `scripts/migrate.js` splits files on); an address that doesn't end in the state and a ZIP; a missing update target; no coordinates; or a **possible duplicate** (same name already in that state). Publish a checked duplicate with `--allow-duplicate <id>`; fix other holds by hand in a data migration, like the listing migrations.
+3. With `--write`, check the generated file against the reviewer email or `npm run review -- --postgres show <id>`, then open it as a data PR. **Nothing is live until that PR merges and deploys.**
+
+What the migration does:
+
+- **New shops** are inserted with `source_file = 'community_submission:<id>'`. They are skipped if a shop with the same name (any case) and address exists, and only added to a database that holds the state's seed listings, so fresh and test databases stay empty. They are added to the search index unless an insert trigger already does that.
+- **Updates** change name, address, state, price level and coordinates, and apply only if the shop still has the name and address it had when the file was generated, so a later edit is never overwritten. The search index is updated the same way.
+- **Coordinates** are a US Census street match where one exists, otherwise the ZIP centroid (`src/lib/geocoder.js`); `--offline` uses ZIP centroids only. A submission with neither is held, so every published shop appears in Find Near Me.
+- **Addresses** are normalised to the directory's form (`street, City, ST 12345, USA`).
+- **Not published**: phone number, website and description have no column in `coffee_shops`.
+- **Record**: each published id gets a `-- published-submission: <id>` line in the migration header, and later runs skip it. The repository is the record, so closing an unmerged PR un-publishes; the queue's `approved` status is not changed.
 
 ## Deploy, migration and rollback
 
@@ -115,6 +141,7 @@ None of these migrations has a `down` section. `npm run migrate -- down` refuses
 - `tests/integration/postgres-queue.test.js`: migration runner (fresh, re-run, edited file refused, failed file rolled back, concurrent runners); `lcs_app` and `lcs_reviewer` grants; immutability and append-only triggers; CHECK constraints; `POST /coffee-shops` end to end on Postgres with replay and 422; boot with an unreachable Postgres resolves and answers 503.
 - `tests/integration/review-submissions-postgres.test.js`: the review CLI as a subprocess with real login roles: refuses the owner/superuser and `lcs_app` logins, never falls back to `DATABASE_URL`, digest parity with SQLite, dry runs write nothing, stale and non-pending decisions refused, rollback when the audit insert or the status update fails, 8 racing processes with exactly one decision landing, and the reviewer login unable to edit content or rewrite the audit.
 - Postgres suites run when `PG_TEST_DATABASE_URL` is set (each creates and drops its own database). CI runs them against a `postgres:16` service with `REQUIRE_PG_TESTS=1`, so a missing database fails the run instead of skipping.
+- `tests/integration/publish-approved.test.js` and `publish-approved-postgres.test.js`: `npm run publish:approved` against a directory built from the real migration chain and against a real Postgres queue read as an `lcs_reviewer` login. The generated migration is applied the way `scripts/migrate.js` applies it, then checked: literal storage of hostile text, coordinates, search index with and without sync triggers, the update guard, the seeded-state guard, re-runs skipping published ids, and no writes to either database. `tests/unit/scripts/publication.test.js` covers escaping, address normalisation and file naming.
 - `tests/integration/submissions.test.js`: 202 pending for POST/PUT, published rows deep-equal before and after every test, frontend payload shape, rejection of invalid lengths/types/enums/URLs/ids with nothing stored in either table.
 - `tests/unit/usecases/submissions.test.js`: field-by-field validation, `parseShopId`, and the capacity-checked INSERT.
 - `tests/integration/write-rate-limit.test.js`: 429 + `Retry-After`; a shared budget across POST/PUT, case and trailing-slash variants and the legacy alias; spoofed forwarding headers; rotated keys; invalid, malformed and oversized bodies spend budget; production `trust proxy` keying; reads and preflights not counted.
@@ -132,7 +159,7 @@ Lock-only, semver-compatible, limited to the request path: express 4.22.3, body-
 
 ## Known limitations and follow-ups
 
-- With `DATABASE_URL` set the queue is durable (see above). Decisions are recorded with the operator CLI (`--postgres`); there is still no review UI or publication path.
+- With `DATABASE_URL` set the queue is durable (see above). Decisions are recorded with the operator CLI (`--postgres`) and published through `npm run publish:approved` and a data PR; there is no review UI.
 - Rate limiting is per IP. A distributed attacker can still fill the queue up to the cap, after which they hit 503.
 
 ### Restore drill (2026-11-27, #23)

@@ -1,0 +1,305 @@
+/**
+ * Integration Tests — npm run publish:approved (scripts/publish-approved.js)
+ *
+ * Builds a directory database from the real migration chain, seeds published
+ * shops plus approved/pending submissions in the SQLite queue, runs the CLI as
+ * a subprocess, then applies the generated migration exactly as
+ * scripts/migrate.js does (split on "-- migration:up|down", exec the up part)
+ * and checks the result: rows, coordinates, search index, guards, re-runs.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
+const sqlite3 = require('sqlite3');
+const { payloadDigest } = require('../../scripts/lib/submission-digest');
+
+const ROOT = path.join(__dirname, '..', '..');
+const CLI = path.join(ROOT, 'scripts', 'publish-approved.js');
+const REPO_MIGRATIONS = path.join(ROOT, 'migrations');
+const DATE = '2099-01-01';
+
+function open(file) {
+    return new Promise((resolve, reject) => {
+        const db = new sqlite3.Database(file, (err) => (err ? reject(err) : resolve(db)));
+    });
+}
+const all = (db, sql, params = []) => new Promise((resolve, reject) => db.all(sql, params, (e, r) => (e ? reject(e) : resolve(r))));
+const exec = (db, sql) => new Promise((resolve, reject) => db.exec(sql, (e) => (e ? reject(e) : resolve())));
+const close = (db) => new Promise((resolve) => db.close(() => resolve()));
+
+async function withDb(file, fn) {
+    const db = await open(file);
+    try {
+        return await fn(db);
+    } finally {
+        await close(db);
+    }
+}
+
+/** The up section, parsed the way scripts/migrate.js parses it. */
+function upSection(sql) {
+    const parts = sql.split(/-- migration:(up|down)/i);
+    const i = parts.findIndex((p) => p.trim().toLowerCase() === 'up');
+    return parts[i + 1];
+}
+
+function run(args) {
+    const res = spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, DATABASE_URL: '' } });
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr, json: res.status === 0 ? JSON.parse(res.stdout) : null };
+}
+
+const SHOPS = [
+    // id, name, address, state, source, lat, lon
+    [1, 'Fleet Coffee', '804 Congress Ave, Austin, TX 78701, USA', 'TX', 'state_tx.json', 30.27, -97.74],
+    [2, 'Old Name Cafe', '1 Main St, Austin, TX 78701, USA', 'TX', 'state_tx.json', 30.26, -97.73],
+    [3, 'Maine Seed', '1 Fore St, Portland, ME 04101, USA', 'ME', 'state_me.json', 43.65, -70.26],
+];
+
+function submission(id, kind, fields) {
+    return {
+        id, kind, target_shop_id: null, price_level: null, phone_number: '+1 555 0100', website: 'https://example.com',
+        description: 'Submitter text', language_code: 'en', created_at: 1000 + id, ...fields,
+    };
+}
+
+const SUBMISSIONS = [
+    { row: submission(1, 'create', { name: 'Restart Proof Roasters', address: '9 Elm St, Portland, Maine 04101', state: 'ME', price_level: 'PRICE_LEVEL_MODERATE' }), status: 'approved' },
+    { row: submission(2, 'create', { name: "O'Brien's'); DROP TABLE coffee_shops; --", address: '5 Congress Ave, Austin, Texas 78701', state: 'TX' }), status: 'approved' },
+    { row: submission(3, 'create', { name: 'Sneaky -- migration:down', address: '6 Congress Ave, Austin, Texas 78701', state: 'TX' }), status: 'approved' },
+    { row: submission(4, 'create', { name: 'Fleet Coffee', address: '200 Lamar Blvd, Austin, Texas 78704', state: 'TX' }), status: 'approved' },
+    { row: submission(5, 'create', { name: 'fleet coffee', address: '804 Congress Ave, Austin, TX 78701, USA', state: 'TX' }), status: 'approved' },
+    { row: submission(6, 'update', { target_shop_id: 2, name: 'New Name Cafe', address: '1 Main St, Austin, Texas 78701', state: 'TX', price_level: 'PRICE_LEVEL_INEXPENSIVE' }), status: 'approved' },
+    { row: submission(7, 'update', { target_shop_id: 999999, name: 'Ghost', address: '1 Main St, Austin, Texas 78701', state: 'TX' }), status: 'approved' },
+    { row: submission(8, 'create', { name: 'Tampered', address: '7 Congress Ave, Austin, Texas 78701', state: 'TX' }), status: 'approved', badDigest: true },
+    { row: submission(9, 'create', { name: 'Still Pending', address: '8 Congress Ave, Austin, Texas 78701', state: 'TX' }), status: 'pending' },
+    { row: submission(10, 'create', { name: 'No Zip Cafe', address: '10 Congress Ave, Austin, Texas', state: 'TX' }), status: 'approved' },
+];
+
+const q = (v) => (v === null ? 'NULL' : typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`);
+
+/** Directory + queue in one SQLite file, as in development. */
+async function buildDatabase(file) {
+    await withDb(file, (db) => exec(db, `CREATE TABLE coffee_shops (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, address TEXT NOT NULL, price_level TEXT,
+        language_code TEXT DEFAULT 'en', source_file TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, state TEXT);`));
+    execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'migrate.js'), 'up'], {
+        cwd: ROOT, env: { ...process.env, DB_PATH: file }, encoding: 'utf8',
+    });
+    await withDb(file, async (db) => {
+        // The real chain creates the search index only from a data migration
+        // that found its state's seed rows; make sure it exists, unindexed.
+        await exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS coffee_shops_fts USING fts5(name, address, content='coffee_shops', content_rowid='id');");
+        for (const [id, name, address, state, source, lat, lon] of SHOPS) {
+            await exec(db, `INSERT INTO coffee_shops (id, name, address, price_level, state, source_file, latitude, longitude)
+                VALUES (${id}, ${q(name)}, ${q(address)}, '', ${q(state)}, ${q(source)}, ${lat}, ${lon});`);
+        }
+        await exec(db, "INSERT INTO coffee_shops_fts (rowid, name, address) SELECT id, name, address FROM coffee_shops;");
+        for (const { row, status, badDigest } of SUBMISSIONS) {
+            await exec(db, `INSERT INTO shop_submissions (id, kind, target_shop_id, name, address, state, price_level,
+                    phone_number, website, description, language_code, status, created_at)
+                VALUES (${row.id}, ${q(row.kind)}, ${q(row.target_shop_id)}, ${q(row.name)}, ${q(row.address)}, ${q(row.state)},
+                    ${q(row.price_level)}, ${q(row.phone_number)}, ${q(row.website)}, ${q(row.description)}, 'en', 'pending', ${row.created_at});`);
+            if (status === 'approved') {
+                const sha = badDigest ? 'f'.repeat(64) : payloadDigest(row);
+                await exec(db, `INSERT INTO submission_reviews (submission_id, old_status, new_status, reviewer, reason, payload_sha256, decided_at)
+                    VALUES (${row.id}, 'pending', 'approved', 'owner', 'checked', '${sha}', 1767225600);
+                    UPDATE shop_submissions SET status = 'approved' WHERE id = ${row.id};`);
+            }
+        }
+    });
+}
+
+function copyMigrations(dest) {
+    fs.mkdirSync(dest);
+    for (const f of fs.readdirSync(REPO_MIGRATIONS).filter((n) => n.endsWith('.sql'))) {
+        fs.copyFileSync(path.join(REPO_MIGRATIONS, f), path.join(dest, f));
+    }
+}
+
+const ftsIds = (db, term) => all(db, 'SELECT rowid AS id FROM coffee_shops_fts WHERE coffee_shops_fts MATCH ? ORDER BY rowid', [term])
+    .then((rows) => rows.map((r) => r.id));
+
+describe('publish:approved', () => {
+    let tmp;
+    let template;
+
+    beforeAll(async () => {
+        tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lcs-publish-'));
+        template = path.join(tmp, 'template.db');
+        await buildDatabase(template);
+    }, 60000);
+
+    afterAll(() => {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    function caseDir() {
+        const dir = fs.mkdtempSync(path.join(tmp, 'case-'));
+        const db = path.join(dir, 'lcs.db');
+        fs.copyFileSync(template, db);
+        const migrations = path.join(dir, 'migrations');
+        copyMigrations(migrations);
+        return { db, migrations };
+    }
+
+    const args = ({ db, migrations }, extra = []) => [
+        '--db', db, '--directory', db, '--migrations-dir', migrations, '--offline', '--date', DATE, ...extra,
+    ];
+
+    it('dry run: plans creates and updates, holds what is unsafe or doubtful, and writes nothing', () => {
+        const c = caseDir();
+        const before = fs.readdirSync(c.migrations).sort();
+        const res = run(args(c));
+        expect(res.stderr).toBe('');
+        expect(res.status).toBe(0);
+        const out = res.json;
+
+        expect(out.dryRun).toBe(true);
+        expect(out.approved).toBe(9); // #9 is still pending
+        expect(out.publish.map((p) => p.id)).toEqual([1, 2, 6]);
+        expect(out.publish[0]).toEqual({
+            id: 1, kind: 'create', name: 'Restart Proof Roasters', address: '9 Elm St, Portland, ME 04101, USA',
+            state: 'ME', priceLevel: 'PRICE_LEVEL_MODERATE', coordinates: 'zip',
+        });
+        expect(out.publish[2]).toMatchObject({ id: 6, kind: 'update', targetShopId: 2, coordinates: 'unchanged' });
+
+        const held = Object.fromEntries(out.held.map((h) => [h.id, h.reason]));
+        expect(Object.keys(held).map(Number).sort((a, b) => a - b)).toEqual([3, 4, 7, 8, 10]);
+        expect(held[3]).toMatch(/cannot go into a migration/);
+        expect(held[4]).toMatch(/possible duplicate of shop 1 .*--allow-duplicate 4/);
+        expect(held[7]).toMatch(/target shop 999999 is not in the directory/);
+        expect(held[8]).toMatch(/digest mismatch/);
+        expect(held[10]).toMatch(/does not end in/);
+        expect(out.skipped).toEqual([{ id: 5, reason: 'already listed as shop 1' }]);
+
+        expect(fs.readdirSync(c.migrations).sort()).toEqual(before);
+    });
+
+    it('--write: the migration applies cleanly, publishes literally, indexes search, and only touches what it lists', async () => {
+        const c = caseDir();
+        const res = run(args(c, ['--write']));
+        expect(res.status).toBe(0);
+        const file = path.join(c.migrations, '20990101_01_publish_community_submissions.sql');
+        expect(res.json.migration).toBe(path.relative(ROOT, file));
+        const sql = fs.readFileSync(file, 'utf8');
+
+        // Header markers, and the runner's split yields exactly one up section.
+        expect(sql.match(/^-- published-submission: \d+/gm)).toEqual([
+            '-- published-submission: 1', '-- published-submission: 2', '-- published-submission: 6',
+        ]);
+        expect(sql.split(/-- migration:(up|down)/i)).toHaveLength(3);
+        expect(sql).not.toMatch(/Submitter text|example\.com|555 0100/); // not directory columns
+
+        await withDb(c.db, async (db) => {
+            const before = await all(db, 'SELECT id, name, address FROM coffee_shops ORDER BY id');
+            await exec(db, upSection(sql));
+
+            const added = await all(db, "SELECT name, address, state, price_level, source_file, latitude, longitude, created_at FROM coffee_shops WHERE source_file LIKE 'community_submission:%' ORDER BY source_file");
+            expect(added).toEqual([
+                expect.objectContaining({ name: 'Restart Proof Roasters', address: '9 Elm St, Portland, ME 04101, USA', state: 'ME',
+                    price_level: 'PRICE_LEVEL_MODERATE', source_file: 'community_submission:1', created_at: `${DATE} 00:00:00` }),
+                expect.objectContaining({ name: "O'Brien's'); DROP TABLE coffee_shops; --", address: '5 Congress Ave, Austin, TX 78701, USA',
+                    state: 'TX', price_level: '', source_file: 'community_submission:2' }),
+            ]);
+            for (const row of added) {
+                expect(Number.isFinite(row.latitude)).toBe(true);
+                expect(Number.isFinite(row.longitude)).toBe(true);
+            }
+
+            const [shop2] = await all(db, 'SELECT name, address, price_level, latitude, longitude FROM coffee_shops WHERE id = 2');
+            expect(shop2).toEqual({ name: 'New Name Cafe', address: '1 Main St, Austin, TX 78701, USA',
+                price_level: 'PRICE_LEVEL_INEXPENSIVE', latitude: 30.26, longitude: -97.73 });
+
+            // Nothing else changed.
+            const after = await all(db, "SELECT id, name, address FROM coffee_shops WHERE id <> 2 AND (source_file IS NULL OR source_file NOT LIKE 'community_submission:%') ORDER BY id");
+            expect(after).toEqual(before.filter((r) => r.id !== 2));
+
+            // Search: new shops found, the renamed shop found by its new name only, once.
+            const [restart] = await all(db, "SELECT id FROM coffee_shops WHERE source_file = 'community_submission:1'");
+            expect(await ftsIds(db, 'Restart')).toEqual([restart.id]);
+            expect(await ftsIds(db, '"New Name"')).toEqual([2]);
+            expect(await ftsIds(db, '"Old Name"')).toEqual([]);
+            await exec(db, "INSERT INTO coffee_shops_fts(coffee_shops_fts) VALUES('integrity-check');");
+        });
+
+        // A second run skips everything this migration published.
+        const again = run(args(c));
+        expect(again.json.publish).toEqual([]);
+        expect(again.json.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6]);
+    });
+
+    it('an update does not overwrite a shop edited after the file was generated', async () => {
+        const c = caseDir();
+        run(args(c, ['--write']));
+        const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
+        await withDb(c.db, async (db) => {
+            await exec(db, `INSERT INTO coffee_shops_fts (coffee_shops_fts, rowid, name, address) VALUES ('delete', 2, 'Old Name Cafe', '1 Main St, Austin, TX 78701, USA');
+                UPDATE coffee_shops SET name = 'Edited Since' WHERE id = 2;
+                INSERT INTO coffee_shops_fts (rowid, name, address) VALUES (2, 'Edited Since', '1 Main St, Austin, TX 78701, USA');`);
+            await exec(db, upSection(sql));
+            const [shop2] = await all(db, 'SELECT name, price_level FROM coffee_shops WHERE id = 2');
+            expect(shop2).toEqual({ name: 'Edited Since', price_level: '' });
+            expect(await ftsIds(db, '"Edited Since"')).toEqual([2]);
+            expect(await ftsIds(db, '"New Name"')).toEqual([]);
+            await exec(db, "INSERT INTO coffee_shops_fts(coffee_shops_fts) VALUES('integrity-check');");
+        });
+    });
+
+    it('with the test schema\'s sync triggers, search stays consistent (no double indexing)', async () => {
+        const c = caseDir();
+        run(args(c, ['--write']));
+        const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
+        await withDb(c.db, async (db) => {
+            await exec(db, `
+                CREATE TRIGGER coffee_shops_ai AFTER INSERT ON coffee_shops BEGIN
+                    INSERT INTO coffee_shops_fts(rowid, name, address) VALUES (new.id, new.name, new.address);
+                END;
+                CREATE TRIGGER coffee_shops_au AFTER UPDATE ON coffee_shops BEGIN
+                    INSERT INTO coffee_shops_fts(coffee_shops_fts, rowid, name, address) VALUES ('delete', old.id, old.name, old.address);
+                    INSERT INTO coffee_shops_fts(rowid, name, address) VALUES (new.id, new.name, new.address);
+                END;`);
+            await exec(db, upSection(sql));
+            const [restart] = await all(db, "SELECT id FROM coffee_shops WHERE source_file = 'community_submission:1'");
+            expect(await ftsIds(db, 'Restart')).toEqual([restart.id]);
+            expect(await ftsIds(db, '"New Name"')).toEqual([2]);
+            await exec(db, "INSERT INTO coffee_shops_fts(coffee_shops_fts) VALUES('integrity-check');");
+        });
+    });
+
+    it('adds nothing to a database without that state\'s seed listings (fresh or test databases)', async () => {
+        const c = caseDir();
+        run(args(c, ['--write']));
+        const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
+        await withDb(c.db, async (db) => {
+            await exec(db, "UPDATE coffee_shops SET source_file = 'other.json' WHERE source_file IN ('state_tx.json', 'state_me.json');");
+            await exec(db, upSection(sql));
+            expect(await all(db, "SELECT id FROM coffee_shops WHERE source_file LIKE 'community_submission:%'")).toEqual([]);
+        });
+    });
+
+    it('--allow-duplicate publishes a held same-name shop', () => {
+        const c = caseDir();
+        const out = run(args(c, ['--allow-duplicate', '4'])).json;
+        expect(out.publish.map((p) => p.id)).toEqual([1, 2, 4, 6]);
+    });
+
+    it('rejects bad arguments before touching any database', () => {
+        const c = caseDir();
+        expect(run(['--db', c.db, '--postgres']).status).toBe(2);
+        expect(run([...args(c), '--allow-duplicate', 'abc']).status).toBe(2);
+        expect(run([...args(c).filter((a) => a !== DATE && a !== '--date'), '--date', '12/12/2026']).status).toBe(2);
+        const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2026-01-01', '--write']);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toMatch(/would not sort after existing migration/);
+    });
+
+    it('never writes to the directory or queue databases', () => {
+        const c = caseDir();
+        const hash = (f) => require('crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+        const before = hash(c.db);
+        run(args(c, ['--write']));
+        expect(hash(c.db)).toBe(before);
+    });
+});

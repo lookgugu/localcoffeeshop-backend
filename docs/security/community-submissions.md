@@ -97,10 +97,10 @@ REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres
 REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres --write
 ```
 
-1. Run it from a checkout of current `main` (it reads `data/coffee_shops.db` and `migrations/`). It connects as the reviewer login in a read-only session; never the app's `DATABASE_URL`.
+1. Run it from a checkout of current `main`. It checks against the directory as it will be once deployed: a temporary copy of `data/coffee_shops.db` with every migration in `migrations/` applied by `scripts/migrate.js` (the tracked file only gets them at boot), so shops added by data migrations and earlier publications are visible. The file itself is never written. It connects to the queue as the reviewer login in a read-only session; never the app's `DATABASE_URL`.
 2. Read the plan. Each approved submission is **published**, **held** (with the reason) or **skipped**:
    - *skipped*: already published by an earlier migration, already listed with the same name and address, or an update the shop already matches.
-   - *held*: content differs from what was approved; unknown state; text that cannot go into a migration (control characters, or `-- migration:`, which `scripts/migrate.js` splits files on); an address that doesn't end in the state and a ZIP; a missing update target; no coordinates; or a **possible duplicate** (same name already in that state). Publish a checked duplicate with `--allow-duplicate <id>`; fix other holds by hand in a data migration, like the listing migrations.
+   - *held*: a second same-name new shop, or a second update to the same shop, in one run (the update waits for the next run, after the first merges); content differs from what was approved; unknown state; text that cannot go into a migration (control characters, or `-- migration:`, which `scripts/migrate.js` splits files on); an address that doesn't end in the state and a ZIP; a missing update target; no coordinates; or a **possible duplicate** (same name already in that state). Publish a checked duplicate with `--allow-duplicate <id>`; fix other holds by hand in a data migration, like the listing migrations.
 3. With `--write`, check the generated file against the reviewer email or `npm run review -- --postgres show <id>`, then open it as a data PR. **Nothing is live until that PR merges and deploys.**
 
 What the migration does:

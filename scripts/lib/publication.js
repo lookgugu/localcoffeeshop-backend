@@ -96,6 +96,10 @@ async function planPublication({ rows, published, directory, geocode, enums, all
     const held = [];
     const skipped = [];
     const hold = (row, reason) => held.push({ id: row.id, kind: row.kind, name: row.name, reason });
+    // Within one run the directory doesn't show what this run will add or
+    // change, so track it: same-name creates per state, updates per shop.
+    const plannedNames = new Map(); // "ST|lower name" -> submission id
+    const plannedTargets = new Map(); // shop id -> submission id
 
     for (const row of rows) {
         if (published.has(row.id)) {
@@ -142,22 +146,38 @@ async function planPublication({ rows, published, directory, geocode, enums, all
                 skipped.push({ id: row.id, reason: `already listed as shop ${exact.id}` });
                 continue;
             }
-            const similar = await directory.findByNameInState(row.name, row.state);
-            if (similar && !allowDuplicates.has(row.id)) {
-                hold(row, `possible duplicate of shop ${similar.id} (${similar.address}); `
-                    + `publish anyway with --allow-duplicate ${row.id}`);
-                continue;
+            const nameKey = `${row.state}|${row.name.toLowerCase()}`;
+            if (!allowDuplicates.has(row.id)) {
+                const similar = await directory.findByNameInState(row.name, row.state);
+                if (similar) {
+                    hold(row, `possible duplicate of shop ${similar.id} (${similar.address}); `
+                        + `publish anyway with --allow-duplicate ${row.id}`);
+                    continue;
+                }
+                if (plannedNames.has(nameKey)) {
+                    hold(row, `possible duplicate of submission ${plannedNames.get(nameKey)} in this run; `
+                        + `publish anyway with --allow-duplicate ${row.id}`);
+                    continue;
+                }
             }
             const point = await geocode(address);
             if (!point) {
                 hold(row, 'could not geocode the address (no street match and no known ZIP)');
                 continue;
             }
+            plannedNames.set(nameKey, row.id);
             publish.push({ ...base, priceLevel: row.price_level || '', point });
             continue;
         }
 
         // kind === 'update'
+        if (plannedTargets.has(row.target_shop_id)) {
+            // Its guard would be written against the shop as it is now, and
+            // fail after the earlier update applies. Leave it for the next run.
+            hold(row, `submission ${plannedTargets.get(row.target_shop_id)} already updates shop ${row.target_shop_id} `
+                + 'in this run; re-run after that migration merges');
+            continue;
+        }
         const target = await directory.getById(row.target_shop_id);
         if (!target) {
             hold(row, `target shop ${row.target_shop_id} is not in the directory`);
@@ -183,6 +203,7 @@ async function planPublication({ rows, published, directory, geocode, enums, all
         } else {
             point = { latitude: target.latitude, longitude: target.longitude, source: 'unchanged' };
         }
+        plannedTargets.set(row.target_shop_id, row.id);
         publish.push({ ...base, priceLevel, point, target });
     }
     return { publish, held, skipped };

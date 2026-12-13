@@ -4,11 +4,17 @@
  * Turn approved community submissions into a directory migration (backend #24).
  *
  * Reads approved submissions and their review records (read-only), checks
- * them against the published directory (read-only), geocodes them, and
+ * them against the published directory, geocodes them, and
  * prints a plan. With --write it also writes one forward-only migration to
  * migrations/, to be opened as a normal data PR: CI and review still gate
  * what reaches the live directory. Nothing is published until that PR merges
  * and deploys. See docs/security/community-submissions.md, "Publication".
+ *
+ * The directory is checked as it will be when deployed: a temporary copy of
+ * --directory with every migration in --migrations-dir applied by the real
+ * scripts/migrate.js (the tracked file only gets them at boot), so shops added
+ * by data migrations, including earlier publications, are visible. The file
+ * itself is never written.
  *
  * Usage:
  *   node scripts/publish-approved.js (--postgres | --db <sqlite file>)
@@ -22,14 +28,17 @@
  *   --offline          skip the US Census geocoder; use ZIP centroids only
  *   --allow-duplicate  publish a new shop even though the state already has a
  *                      shop with the same name (repeatable)
- *   --directory        directory database (default data/coffee_shops.db)
+ *   --directory        directory database (default data/coffee_shops.db); never
+ *                      written: planning uses an up-to-date temporary copy
  *   --migrations-dir   where migrations live (default migrations/)
  *
  * Exit codes: 0 ok, 1 refused/failed, 2 usage error. Results are JSON on stdout.
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { parseArgs } = require('util');
 const sqlite3 = require('sqlite3');
 const enums = require('../src/enums');
@@ -95,6 +104,38 @@ function parseCli(argv) {
         directory: path.resolve(v.directory || path.join(ROOT, 'data', 'coffee_shops.db')),
         migrationsDir: path.resolve(v['migrations-dir'] || path.join(ROOT, 'migrations')),
     };
+}
+
+// --- Directory: an up-to-date temporary copy -------------------------------------
+
+/**
+ * Copy the directory database and apply every pending migration from
+ * `migrationsDir` with the real runner. Returns the copy's path, the number
+ * of migrations applied, and a cleanup function.
+ */
+function migratedDirectoryCopy(file, migrationsDir) {
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        throw new RefusedError(`directory database ${JSON.stringify(file)} is not an existing file`);
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lcs-publish-'));
+    const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
+    try {
+        const copy = path.join(tmp, 'directory.db');
+        fs.copyFileSync(file, copy);
+        const res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'migrate.js'), 'up'], {
+            cwd: ROOT,
+            env: { ...process.env, DB_PATH: copy, MIGRATIONS_DIR: migrationsDir },
+            encoding: 'utf8',
+        });
+        if (res.status !== 0) {
+            throw new RefusedError(`bringing the directory copy up to date failed: ${(res.stderr || res.stdout).trim().split('\n').pop()}`);
+        }
+        const applied = /Successfully applied (\d+) migration/.exec(res.stdout);
+        return { file: copy, migrationsApplied: applied ? Number(applied[1]) : 0, cleanup };
+    } catch (err) {
+        cleanup();
+        throw err;
+    }
 }
 
 // --- SQLite (read-only) -------------------------------------------------------
@@ -225,7 +266,14 @@ async function main(argv, env) {
         throw new RefusedError(`migrations directory ${JSON.stringify(opts.migrationsDir)} does not exist`);
     }
     const rows = opts.queue.postgres ? await readPostgresQueue(env) : await readSqliteQueue(path.resolve(opts.queue.db));
-    const directory = await directoryReader(opts.directory);
+    const snapshot = migratedDirectoryCopy(opts.directory, opts.migrationsDir);
+    let directory;
+    try {
+        directory = await directoryReader(snapshot.file);
+    } catch (err) {
+        snapshot.cleanup();
+        throw err;
+    }
     const geocode = makeGeocoder(opts.offline
         ? { fetchImpl: () => Promise.reject(new Error('offline')) }
         : {});
@@ -242,11 +290,13 @@ async function main(argv, env) {
         });
     } finally {
         await directory.close();
+        snapshot.cleanup();
     }
 
     const result = {
         dryRun: !opts.write,
         approved: rows.length,
+        directoryMigrationsApplied: snapshot.migrationsApplied,
         publish: plan.publish.map(summarize),
         held: plan.held,
         skipped: plan.skipped,

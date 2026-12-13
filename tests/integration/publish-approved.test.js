@@ -285,6 +285,88 @@ describe('publish:approved', () => {
         expect(out.publish.map((p) => p.id)).toEqual([1, 2, 4, 6]);
     });
 
+    // Review findings on #35.
+    describe('plans against an up-to-date directory and within one run', () => {
+        async function addApproved(file, rows) {
+            await withDb(file, async (db) => {
+                for (const row of rows) {
+                    await exec(db, `INSERT INTO shop_submissions (id, kind, target_shop_id, name, address, state, price_level,
+                            phone_number, website, description, language_code, status, created_at)
+                        VALUES (${row.id}, ${q(row.kind)}, ${q(row.target_shop_id)}, ${q(row.name)}, ${q(row.address)}, ${q(row.state)},
+                            ${q(row.price_level)}, ${q(row.phone_number)}, ${q(row.website)}, ${q(row.description)}, 'en', 'pending', ${row.created_at});
+                        INSERT INTO submission_reviews (submission_id, old_status, new_status, reviewer, reason, payload_sha256, decided_at)
+                        VALUES (${row.id}, 'pending', 'approved', 'owner', 'checked', '${payloadDigest(row)}', 1767225600);
+                        UPDATE shop_submissions SET status = 'approved' WHERE id = ${row.id};`);
+                }
+            });
+        }
+
+        it('sees shops added by repository migrations the directory file has not had applied yet', async () => {
+            const c = caseDir();
+            // A data migration in the repo that the tracked file has not run (as on main today).
+            fs.writeFileSync(path.join(c.migrations, '20980101_01_add_late_shop.sql'), `-- migration:up
+INSERT INTO coffee_shops (id, name, address, price_level, state, source_file, latitude, longitude)
+VALUES (5000, 'Late Added', '50 Late St, Austin, TX 78702, USA', '', 'TX', 'late.mcp', 30.26, -97.71);`);
+            await addApproved(c.db, [
+                submission(20, 'update', { target_shop_id: 5000, name: 'Late Added Renamed', address: '50 Late St, Austin, Texas 78702', state: 'TX' }),
+                submission(21, 'create', { name: 'late added', address: '99 Other St, Austin, Texas 78702', state: 'TX' }),
+            ]);
+            const out = run(args(c)).json;
+            expect(out.publish.map((p) => p.id)).toContain(20);
+            expect(out.held.find((h) => h.id === 21).reason).toMatch(/possible duplicate of shop 5000/);
+            expect(out.held.find((h) => h.id === 20)).toBeUndefined();
+        });
+
+        it('guards a later update with the name its earlier publication gave the shop', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // publishes #6: shop 2 → "New Name Cafe"
+            await addApproved(c.db, [
+                submission(30, 'update', { target_shop_id: 2, name: 'Newest Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02', '--write']);
+            expect(res.status).toBe(0);
+            expect(res.json.publish.map((p) => p.id)).toEqual([30]);
+            const sql = fs.readFileSync(path.join(c.migrations, '20990102_01_publish_community_submissions.sql'), 'utf8');
+            expect(sql).toMatch(/WHERE id = 2 AND name = 'New Name Cafe'/);
+            expect(sql).not.toMatch(/Old Name Cafe/);
+        });
+
+        it('holds a second same-name create in one run unless allowed', async () => {
+            const c = caseDir();
+            await addApproved(c.db, [
+                submission(40, 'create', { name: 'Twin Roasters', address: '40 Twin St, Austin, Texas 78701', state: 'TX' }),
+                submission(41, 'create', { name: 'twin roasters', address: '41 Twin St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            const out = run(args(c)).json;
+            expect(out.publish.map((p) => p.id)).toContain(40);
+            expect(out.held.find((h) => h.id === 41).reason).toMatch(/possible duplicate of submission 40 .*--allow-duplicate 41/);
+            expect(run(args(c, ['--allow-duplicate', '41'])).json.publish.map((p) => p.id)).toEqual(expect.arrayContaining([40, 41]));
+        });
+
+        it('holds a second update to the same shop in one run for the next run', async () => {
+            const c = caseDir();
+            await addApproved(c.db, [
+                submission(50, 'update', { target_shop_id: 1, name: 'Fleet Coffee One', address: '804 Congress Ave, Austin, Texas 78701', state: 'TX' }),
+                submission(51, 'update', { target_shop_id: 1, name: 'Fleet Coffee Two', address: '804 Congress Ave, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            const out = run(args(c)).json;
+            expect(out.publish.map((p) => p.id)).toContain(50);
+            expect(out.publish.map((p) => p.id)).not.toContain(51);
+            expect(out.held.find((h) => h.id === 51).reason).toMatch(/submission 50 already updates shop 1 in this run/);
+        });
+
+        it('leaves the directory file and its directory untouched (works on a temporary copy)', () => {
+            const c = caseDir();
+            const dir = path.dirname(c.db);
+            const snapshot = () => fs.readdirSync(dir).filter((f) => f !== 'migrations').sort()
+                .map((f) => [f, require('crypto').createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex')]);
+            const before = snapshot();
+            fs.writeFileSync(path.join(c.migrations, '20980101_01_add_late_shop.sql'), "-- migration:up\nSELECT 1;");
+            run(args(c));
+            expect(snapshot()).toEqual(before);
+        });
+    });
+
     it('rejects bad arguments before touching any database', () => {
         const c = caseDir();
         expect(run(['--db', c.db, '--postgres']).status).toBe(2);

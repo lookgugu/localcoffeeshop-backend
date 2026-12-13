@@ -18,7 +18,9 @@ const fs = require('fs');
 const path = require('path');
 
 const DB_PATH = process.env.DB_PATH || './coffee_shops.db';
-const MIGRATIONS_DIR = path.join(__dirname, '..', 'migrations');
+// MIGRATIONS_DIR lets scripts/publish-approved.js bring a directory copy up to
+// date from a given folder (tests use a copy of migrations/).
+const MIGRATIONS_DIR = process.env.MIGRATIONS_DIR || path.join(__dirname, '..', 'migrations');
 
 // Open database (not read-only for migrations)
 const db = new sqlite3.Database(DB_PATH, (err) => {

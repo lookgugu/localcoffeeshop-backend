@@ -22,11 +22,11 @@
  * results are JSON on stdout.
  */
 
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { parseArgs } = require('util');
 const sqlite3 = require('sqlite3');
+const { payloadDigest } = require('./lib/submission-digest');
 
 const TRACKED_DB = path.join(__dirname, '..', 'data', 'coffee_shops.db');
 
@@ -62,7 +62,8 @@ const REVIEW_COLUMNS = 'old_status, new_status, reviewer, reason, payload_sha256
 const REQUIRED_TABLES = ['shop_submissions', 'submission_reviews'];
 
 const NOT_PUBLISHED_NOTICE = 'A moderation decision only. Approved does NOT mean published: '
-    + 'this tool never reads or writes coffee_shops, and no publication path exists.';
+    + 'this tool never reads or writes coffee_shops. Publish approved submissions with '
+    + '`npm run publish:approved`, which writes a migration for a reviewed data PR.';
 
 class UsageError extends Error {}
 class RefusedError extends Error {}
@@ -276,20 +277,6 @@ function detail(row) {
         description: row.description,
         languageCode: row.language_code,
     };
-}
-
-/**
- * The digest a reviewer copies from `show` into --expect-sha256. It covers the
- * submission id and every reviewable content field, so a decision cannot be
- * applied to different content than was reviewed. Status is excluded; it is
- * guarded separately (pending-only). Changing this form invalidates digests
- * printed by older versions, which fails closed.
- */
-function payloadDigest(row) {
-    return crypto.createHash('sha256').update(JSON.stringify([
-        'lcs-shop-submission-v1', row.id, row.kind, row.target_shop_id, row.name, row.address, row.state,
-        row.price_level, row.phone_number, row.website, row.description, row.language_code, row.created_at,
-    ])).digest('hex');
 }
 
 function review(row) {

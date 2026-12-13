@@ -15,9 +15,9 @@ It does **not** publish anything. Submissions stay closed in production (`SUBMIS
 | `approve` | `approved` | A moderator judged the proposal acceptable. **It is NOT published.** |
 | `reject` | `rejected` | A moderator declined the proposal. |
 
-The tool never reads or writes `coffee_shops`. No publication path exists, whether endpoint, export or job. Every `show`, dry-run and apply output carries `"published": false` plus a notice saying so.
+The tool never reads or writes `coffee_shops`. Every `show`, dry-run and apply output carries `"published": false` plus a notice saying so. Publication is a separate step: `npm run publish:approved` turns approved submissions into a migration for a reviewed data PR (see [Publication](community-submissions.md#publication)).
 
-*Naming decision.* The commands keep the existing schema vocabulary (`approved`/`rejected`, already enforced by the `shop_submissions` CHECK constraint) rather than introducing `accept-for-export`. Adding a new status would mean rebuilding a forward-only table. Using a command name that differs from the stored status would make the audit harder to read. "Export" would also imply a pipeline that does not exist. Any future publication step must treat `approved` as "eligible for a separate, human-reviewed publication change", not as "live".
+*Naming decision.* The commands keep the existing schema vocabulary (`approved`/`rejected`, already enforced by the `shop_submissions` CHECK constraint) rather than introducing `accept-for-export`. Adding a new status would mean rebuilding a forward-only table. Using a command name that differs from the stored status would make the audit harder to read. Publication (`npm run publish:approved`) treats `approved` as "eligible for a separate, human-reviewed publication change", not as "live".
 
 ## Usage
 
@@ -86,4 +86,4 @@ When this tool was first written, production served an ephemeral SQLite file and
 2. **Idempotency** edge cases closed on the new storage: the expired-key 409 (B-01) and fail-open on storage error (B-02b).
 3. **Confirmed reviewer/owner** with a documented cadence, retention and privacy policy, plus least-privilege identities. The public app must not be able to decide or publish. Reviewer access must be separate and authenticated by the storage/OS layer.
 4. **Proxy verification**: the real DigitalOcean App Platform `X-Forwarded-For` hop behaviour must be verified against `trust proxy = 1` before relying on per-IP write limits.
-5. **Publication** stays a separate, explicitly reviewed change (for example, a human-reviewed data PR). It is not built here.
+5. **Publication** stays a separate, explicitly reviewed change: `npm run publish:approved` writes a migration that goes through a data PR (#24).

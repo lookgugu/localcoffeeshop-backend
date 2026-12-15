@@ -341,6 +341,26 @@ describe('publish:approved', () => {
         expect(out.held.find((h) => h.id === 61).reason).toMatch(/lists no shops in WY/);
     });
 
+    // Backend #36 finding 3: a ZIP from another state put the shop at that
+    // state's ZIP centroid (always with --offline, as here).
+    it('holds an address whose ZIP belongs to another state', async () => {
+        const c = caseDir();
+        await withDb(c.db, async (db) => {
+            for (const [id, address] of [[62, '62 Main St, Austin, Texas 02139'], [63, '63 Main St, Austin, Texas 00100']]) {
+                await exec(db, `INSERT INTO shop_submissions (id, kind, name, address, state, language_code, status, created_at)
+                    VALUES (${id}, 'create', 'Wrong Zip Cafe ${id}', '${address}', 'TX', 'en', 'pending', ${1000 + id});`);
+                const row = (await all(db, `SELECT * FROM shop_submissions WHERE id = ${id}`))[0];
+                await exec(db, `INSERT INTO submission_reviews (submission_id, old_status, new_status, reviewer, reason, payload_sha256, decided_at)
+                    VALUES (${id}, 'pending', 'approved', 'owner', 'checked', '${payloadDigest(row)}', 1767225600);
+                    UPDATE shop_submissions SET status = 'approved' WHERE id = ${id};`);
+            }
+        });
+        const out = run(args(c)).json;
+        expect(out.publish.map((p) => p.id)).toEqual([1, 2, 6]);
+        expect(out.held.find((h) => h.id === 62).reason).toBe('ZIP 02139 is in MA, not TX; check the address and fix it by hand');
+        expect(out.held.find((h) => h.id === 63).reason).toBe('ZIP 00100 is not a TX ZIP; check the address and fix it by hand');
+    });
+
     it('--allow-duplicate publishes a held same-name shop', () => {
         const c = caseDir();
         const out = run(args(c, ['--allow-duplicate', '4'])).json;

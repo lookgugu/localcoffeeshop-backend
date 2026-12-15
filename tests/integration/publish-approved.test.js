@@ -230,6 +230,24 @@ describe('publish:approved', () => {
         expect(again.json.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6]);
     });
 
+    // Backend #36 finding 2: two runs before the first data PR merges each write a
+    // migration for the same submission. If both merge, the second must not index
+    // the shop for search again.
+    it('a second migration for the same new shop does not add a second search entry', async () => {
+        const c = caseDir();
+        run(args(c, ['--write']));
+        const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
+        await withDb(c.db, async (db) => {
+            await exec(db, upSection(sql));
+            await exec(db, upSection(sql)); // the duplicate migration
+            const [restart] = await all(db, "SELECT id FROM coffee_shops WHERE source_file = 'community_submission:1'");
+            expect(await all(db, "SELECT count(*) AS n FROM coffee_shops WHERE source_file = 'community_submission:1'")).toEqual([{ n: 1 }]);
+            expect(await ftsIds(db, 'Restart')).toEqual([restart.id]);
+            expect(await all(db, 'SELECT count(*) AS n FROM coffee_shops_fts_docsize WHERE id = ?', [restart.id])).toEqual([{ n: 1 }]);
+            await exec(db, "INSERT INTO coffee_shops_fts(coffee_shops_fts) VALUES('integrity-check');");
+        });
+    });
+
     it('an update does not overwrite a shop edited after the file was generated', async () => {
         const c = caseDir();
         run(args(c, ['--write']));

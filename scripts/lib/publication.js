@@ -21,6 +21,7 @@
 const fs = require('fs');
 const path = require('path');
 const { payloadDigest } = require('./submission-digest');
+const { zipState } = require('../../src/lib/zip-states');
 
 const MARKER_PATTERN = /^-- published-submission: ([1-9][0-9]{0,9})\b/gm;
 const SOURCE_PREFIX = 'community_submission:';
@@ -126,6 +127,16 @@ async function planPublication({ rows, published, directory, geocode, enums, all
         const address = normalizeAddress(row.address, row.state, enums);
         if (!address) {
             hold(row, `address does not end in "${row.state} <ZIP>" or the state's name and a ZIP; fix it by hand`);
+            continue;
+        }
+        // A ZIP from another state would put the shop at that state's ZIP
+        // centroid whenever there is no street match (backend #36).
+        const zip = /(\d{5})(?:-\d{4})?, USA$/.exec(address)[1];
+        const zipIn = zipState(zip);
+        if (zipIn !== row.state) {
+            hold(row, zipIn
+                ? `ZIP ${zip} is in ${zipIn}, not ${row.state}; check the address and fix it by hand`
+                : `ZIP ${zip} is not a ${row.state} ZIP; check the address and fix it by hand`);
             continue;
         }
 

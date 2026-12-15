@@ -44,7 +44,7 @@ const sqlite3 = require('sqlite3');
 const enums = require('../src/enums');
 const { makeGeocoder } = require('../src/lib/geocoder');
 const {
-    findPublishedIds, planPublication, migrationFileName, renderMigration,
+    SOURCE_PREFIX, findPublishedIds, planPublication, migrationFileName, renderMigration,
 } = require('./lib/publication');
 
 const ROOT = path.join(__dirname, '..');
@@ -163,6 +163,9 @@ async function directoryReader(file) {
         findByNameInState: (name, state) => one(
             'SELECT id, address FROM coffee_shops WHERE lower(name) = lower(?) AND state = ? ORDER BY id LIMIT 1', [name, state],
         ),
+        hasListingsInState: async (state) => Boolean(await one(
+            'SELECT 1 FROM coffee_shops WHERE state = ? AND (source_file IS NULL OR source_file NOT LIKE ?) LIMIT 1', [state, `${SOURCE_PREFIX}%`],
+        )),
         close: () => close(db),
     };
 }

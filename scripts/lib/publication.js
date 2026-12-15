@@ -160,6 +160,12 @@ async function planPublication({ rows, published, directory, geocode, enums, all
                     continue;
                 }
             }
+            // The migration only inserts into a state the directory already
+            // lists; hold here rather than report a create it would drop.
+            if (!(await directory.hasListingsInState(row.state))) {
+                hold(row, `the directory lists no shops in ${row.state} yet, so the migration would not add it; publish it by hand`);
+                continue;
+            }
             const point = await geocode(address);
             if (!point) {
                 hold(row, 'could not geocode the address (no street match and no known ZIP)');
@@ -236,7 +242,7 @@ function renderCreate(e, createdAt) {
     const name = sqlString(e.name);
     const address = sqlString(e.address);
     const source = sqlString(`${SOURCE_PREFIX}${e.id}`);
-    const seeded = sqlString(`state_${e.state.toLowerCase()}.json`);
+    const state = sqlString(e.state);
     return [
         `-- Submission ${e.id}: new shop (${e.point.source} coordinates)`,
         'INSERT INTO coffee_shops (name, address, price_level, language_code, source_file, created_at, state, latitude, longitude)',
@@ -244,7 +250,10 @@ function renderCreate(e, createdAt) {
             + `${sqlString(createdAt)}, ${sqlString(e.state)}, ${sqlNumber(e.point.latitude)}, ${sqlNumber(e.point.longitude)}`,
         `WHERE NOT EXISTS (SELECT 1 FROM coffee_shops WHERE source_file = ${source})`,
         `AND NOT EXISTS (SELECT 1 FROM coffee_shops WHERE lower(name) = lower(${name}) AND address = ${address})`,
-        `AND EXISTS (SELECT 1 FROM coffee_shops WHERE source_file = ${seeded});`,
+        // Any listing in the state that isn't itself a community submission. Not
+        // the seed file name: DC and PR were seeded from FIPS-numbered and city
+        // files, so a 'state_dc.json' check dropped every new shop there.
+        `AND EXISTS (SELECT 1 FROM coffee_shops WHERE state = ${state} AND (source_file IS NULL OR source_file NOT LIKE '${SOURCE_PREFIX}%'));`,
     ].join('\n');
 }
 
@@ -314,9 +323,9 @@ function renderMigration(entries, date) {
         '-- have no column in coffee_shops and are not published.',
         '--',
         '-- New shops are skipped if a listing with the same name (any case) and address',
-        '-- already exists, and are only added to a database that holds the seeded',
-        '-- listings for their state, so fresh and test databases stay empty. Their',
-        `-- source_file is '${SOURCE_PREFIX}<id>'.`,
+        '-- already exists, and are only added to a database that already lists shops',
+        '-- in their state (other than community submissions), so fresh and test',
+        `-- databases stay empty. Their source_file is '${SOURCE_PREFIX}<id>'.`,
         '-- Coordinates are a US Census street match where one exists, otherwise the',
         '-- ZIP centroid from data/zip-centroids.csv (src/lib/geocoder.js).',
         '--',

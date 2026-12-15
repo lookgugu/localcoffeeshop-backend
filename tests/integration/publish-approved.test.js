@@ -268,15 +268,59 @@ describe('publish:approved', () => {
         });
     });
 
-    it('adds nothing to a database without that state\'s seed listings (fresh or test databases)', async () => {
+    it('adds nothing to a database that lists no shops in that state (fresh or test databases)', async () => {
         const c = caseDir();
         run(args(c, ['--write']));
         const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
         await withDb(c.db, async (db) => {
-            await exec(db, "UPDATE coffee_shops SET source_file = 'other.json' WHERE source_file IN ('state_tx.json', 'state_me.json');");
+            // Only an earlier community submission is left in TX, which doesn't count.
+            await exec(db, `DELETE FROM coffee_shops WHERE state IN ('TX', 'ME');
+                INSERT INTO coffee_shops (name, address, state, source_file) VALUES ('Earlier Submission', '1 Elm St, Austin, TX 78701, USA', 'TX', 'community_submission:999');`);
             await exec(db, upSection(sql));
-            expect(await all(db, "SELECT id FROM coffee_shops WHERE source_file LIKE 'community_submission:%'")).toEqual([]);
+            expect(await all(db, "SELECT source_file FROM coffee_shops WHERE source_file LIKE 'community_submission:%'"))
+                .toEqual([{ source_file: 'community_submission:999' }]);
         });
+    });
+
+    // Backend #36: DC and PR were seeded from FIPS-numbered and city files, not
+    // state_dc.json / state_pr.json, and the old guard dropped every new shop there.
+    it('publishes a new shop in a state seeded without a state_<code>.json file (DC)', async () => {
+        const c = caseDir();
+        await withDb(c.db, async (db) => {
+            await exec(db, `INSERT INTO coffee_shops (id, name, address, price_level, state, source_file, latitude, longitude)
+                VALUES (60, 'Capitol Seed', '1 First St SE, Washington, DC 20003, USA', '', 'DC', 'state_11.json', 38.88, -77.0);
+                INSERT INTO shop_submissions (id, kind, name, address, state, language_code, status, created_at)
+                VALUES (60, 'create', 'Navy Yard Roasters', '60 M St SE, Washington, DC 20003', 'DC', 'en', 'pending', 1060);`);
+            const row = (await all(db, 'SELECT * FROM shop_submissions WHERE id = 60'))[0];
+            await exec(db, `INSERT INTO submission_reviews (submission_id, old_status, new_status, reviewer, reason, payload_sha256, decided_at)
+                VALUES (60, 'pending', 'approved', 'owner', 'checked', '${payloadDigest(row)}', 1767225600);
+                UPDATE shop_submissions SET status = 'approved' WHERE id = 60;`);
+        });
+        const res = run(args(c, ['--write']));
+        expect(res.status).toBe(0);
+        expect(res.json.publish.map((p) => p.id)).toContain(60);
+        const sql = fs.readFileSync(path.join(c.migrations, '20990101_01_publish_community_submissions.sql'), 'utf8');
+        expect(sql).not.toMatch(/state_dc\.json/);
+        await withDb(c.db, async (db) => {
+            await exec(db, upSection(sql));
+            expect(await all(db, "SELECT name, state FROM coffee_shops WHERE source_file = 'community_submission:60'"))
+                .toEqual([{ name: 'Navy Yard Roasters', state: 'DC' }]);
+        });
+    });
+
+    it('holds a new shop in a state the directory lists no shops in, rather than report it published', async () => {
+        const c = caseDir();
+        await withDb(c.db, async (db) => {
+            await exec(db, `INSERT INTO shop_submissions (id, kind, name, address, state, language_code, status, created_at)
+                VALUES (61, 'create', 'Prairie Roasters', '61 Main St, Cheyenne, WY 82001', 'WY', 'en', 'pending', 1061);`);
+            const row = (await all(db, 'SELECT * FROM shop_submissions WHERE id = 61'))[0];
+            await exec(db, `INSERT INTO submission_reviews (submission_id, old_status, new_status, reviewer, reason, payload_sha256, decided_at)
+                VALUES (61, 'pending', 'approved', 'owner', 'checked', '${payloadDigest(row)}', 1767225600);
+                UPDATE shop_submissions SET status = 'approved' WHERE id = 61;`);
+        });
+        const out = run(args(c)).json;
+        expect(out.publish.map((p) => p.id)).not.toContain(61);
+        expect(out.held.find((h) => h.id === 61).reason).toMatch(/lists no shops in WY/);
     });
 
     it('--allow-duplicate publishes a held same-name shop', () => {

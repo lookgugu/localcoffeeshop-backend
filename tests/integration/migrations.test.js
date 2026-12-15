@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const sqlite3 = require('sqlite3');
+const { zipState } = require('../../src/lib/zip-states');
 
 const ROOT = path.join(__dirname, '..', '..');
 const TRACKED_DB = path.join(ROOT, 'data', 'coffee_shops.db');
@@ -26,6 +27,8 @@ const AUSTIN_MIGRATION = '20261128_01_add_austin_independent_shops.sql';
 const AUSTIN_SOURCE = 'austin_independents_2026-11.mcp';
 const JUNEAU_MIGRATION = '20261129_01_add_juneau_independent_shops.sql';
 const JUNEAU_SOURCE = 'juneau_independents_2026-11.web';
+const STATES_MIGRATION = '20261215_01_fix_misparsed_states.sql';
+const FOSSIL = { id: 6570, from: '1003 Main St, Fossil, OR 84057, USA', to: '1003 Main St, Fossil, OR 97830, USA' };
 const NEW_MIGRATIONS = [
     '20261017_01_create_shop_submissions.sql',
     '20261017_02_idempotency_request_hash.sql',
@@ -37,6 +40,7 @@ const NEW_MIGRATIONS = [
     AUSTIN_MIGRATION,
     JUNEAU_MIGRATION,
     BOSTON_ROASTERS_MIGRATION,
+    STATES_MIGRATION,
 ];
 
 /** Rows added by the Greater Boston roasters, Austin and Juneau migrations, and every other row. */
@@ -64,6 +68,15 @@ function removedListings(migrationFile = CLEANUP_MIGRATION) {
     const tuple = new RegExp(`^\\s*\\((\\d+), ${sqlString}, ${sqlString}\\),?(?: --.*)?$`, 'gm');
     return [...sql.matchAll(tuple)].map(([, id, name, address]) => ({
         id: Number(id), name: name.replace(/''/g, "'"), address: address.replace(/''/g, "'"),
+    }));
+}
+
+/** The (id, address, from, to) state corrections the states migration makes, parsed from its VALUES list. */
+function stateFixes() {
+    const sql = fs.readFileSync(path.join(ROOT, 'migrations', STATES_MIGRATION), 'utf8');
+    const tuple = /^\s*\((\d+), '((?:[^']|'')*)', '([A-Z]{2})', '([A-Z]{2})'\),?(?: --.*)?$/gm;
+    return [...sql.matchAll(tuple)].map(([, id, address, from, to]) => ({
+        id: Number(id), address: address.replace(/''/g, "'"), from, to,
     }));
 }
 
@@ -170,7 +183,7 @@ describe('Migrations (scripts/migrate.js)', () => {
         ]);
     });
 
-    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, reapply is a no-op', async () => {
+    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, fixes misread states, reapply is a no-op', async () => {
         const dbPath = path.join(tmp, 'existing.db');
         fs.copyFileSync(TRACKED_DB, dbPath);
         const rowsBefore = await publishedRows(dbPath);
@@ -197,7 +210,22 @@ describe('Migrations (scripts/migrate.js)', () => {
             expect(keptById.get(listing.id)).toEqual(expect.objectContaining(listing));
         }
         const removedIds = new Set(removed.map((l) => l.id));
-        const before = digest(rowsBefore.filter((r) => keptById.has(r.id) && !removedIds.has(r.id)));
+        // Every state correction names a kept, unremoved row, exactly as matched, so none is a silent no-op.
+        const fixes = stateFixes();
+        expect(fixes).toHaveLength(163);
+        for (const f of fixes) {
+            expect(removedIds.has(f.id)).toBe(false);
+            expect(keptById.get(f.id)).toEqual(expect.objectContaining({ address: f.address, state: f.from }));
+        }
+        expect(keptById.get(FOSSIL.id)).toEqual(expect.objectContaining({ address: FOSSIL.from, state: 'OR' }));
+        const fixById = new Map(fixes.map((f) => [f.id, f]));
+        const before = digest(rowsBefore
+            .filter((r) => keptById.has(r.id) && !removedIds.has(r.id))
+            .map((r) => {
+                if (fixById.has(r.id)) return { ...r, state: fixById.get(r.id).to };
+                if (r.id === FOSSIL.id) return { ...r, address: FOSSIL.to };
+                return r;
+            }));
 
         migrate(dbPath, 'up');
 
@@ -252,6 +280,16 @@ describe('Migrations (scripts/migrate.js)', () => {
         expect(await search('slacktide')).toEqual([{ name: 'SlackTide Coffee Roasters' }]);
         expect(await search('flightpath')).toEqual([{ name: 'Flightpath Coffeehouse' }]);
         expect(await search('coppa juneau')).toEqual([{ name: 'Coppa' }]);
+        // Fossil's corrected ZIP is searchable, and the index has no entry left for the old one.
+        expect(await search('fossil 97830')).toEqual([{ name: 'Espresso Yourself' }]);
+        expect(await search('fossil 84057')).toEqual([]);
+        await withDb(dbPath, (db) => exec(db, "INSERT INTO coffee_shops_fts(coffee_shops_fts) VALUES('integrity-check')"));
+        // Every listing's state is the one written in its address, and its ZIP is in that state.
+        const misfiled = (await publishedRows(dbPath)).filter((r) => {
+            const m = /, ([A-Z]{2}) (\d{5})(?:-\d{4})?, USA$/.exec(r.address);
+            return m && (m[1] !== r.state || (zipState(m[2]) && zipState(m[2]) !== r.state));
+        });
+        expect(misfiled).toEqual([]);
         const afterFirst = digest([...rest, ...austin, ...juneau, ...boston]);
         expect(await appliedMigrations(dbPath)).toEqual(expect.arrayContaining([...appliedBefore, ...NEW_MIGRATIONS]));
         const remainingChains = await withDb(dbPath, (db) => all(db, "SELECT id FROM coffee_shops WHERE lower(name) LIKE '%starbucks%' OR lower(name) LIKE '%dunkin%'"));
@@ -370,7 +408,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION,
+                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
             ].sort());
             expect({ ...after, ledger: before.ledger }).toEqual(before);
             expect(migrate(dbPath, 'up')).toMatch(/No pending migrations/);
@@ -393,7 +431,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION,
+                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(after.keys).toEqual(before.keys);
@@ -418,7 +456,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION,
+                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(await columns(dbPath, 'idempotency_keys')).toContain('request_hash');

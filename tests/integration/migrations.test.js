@@ -28,6 +28,7 @@ const AUSTIN_SOURCE = 'austin_independents_2026-11.mcp';
 const JUNEAU_MIGRATION = '20261129_01_add_juneau_independent_shops.sql';
 const JUNEAU_SOURCE = 'juneau_independents_2026-11.web';
 const STATES_MIGRATION = '20261215_01_fix_misparsed_states.sql';
+const NON_US_MIGRATION = '20261215_02_remove_non_us_and_test_listings.sql';
 const FOSSIL = { id: 6570, from: '1003 Main St, Fossil, OR 84057, USA', to: '1003 Main St, Fossil, OR 97830, USA' };
 const NEW_MIGRATIONS = [
     '20261017_01_create_shop_submissions.sql',
@@ -41,6 +42,7 @@ const NEW_MIGRATIONS = [
     JUNEAU_MIGRATION,
     BOSTON_ROASTERS_MIGRATION,
     STATES_MIGRATION,
+    NON_US_MIGRATION,
 ];
 
 /** Rows added by the Greater Boston roasters, Austin and Juneau migrations, and every other row. */
@@ -183,7 +185,7 @@ describe('Migrations (scripts/migrate.js)', () => {
         ]);
     });
 
-    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, fixes misread states, reapply is a no-op', async () => {
+    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, fixes misread states, removes non-US and test listings, reapply is a no-op', async () => {
         const dbPath = path.join(tmp, 'existing.db');
         fs.copyFileSync(TRACKED_DB, dbPath);
         const rowsBefore = await publishedRows(dbPath);
@@ -204,7 +206,9 @@ describe('Migrations (scripts/migrate.js)', () => {
         expect(removedNonCoffee).toContainEqual({ id: 27841, name: 'Woods Hill Table', address: '24 Commonwealth Ave, Concord, MA 01742, USA' });
         expect(removedStarbucks).toHaveLength(1234);
         expect(removedDunkin).toHaveLength(369);
-        const removed = [...removedNonCoffee, ...removedStarbucks, ...removedDunkin];
+        const removedNonUs = removedListings(NON_US_MIGRATION);
+        expect(removedNonUs.map((l) => l.id)).toEqual([4767, 17466, 9862]);
+        const removed = [...removedNonCoffee, ...removedStarbucks, ...removedDunkin, ...removedNonUs];
         const keptById = new Map([...kept.values()].map((r) => [r.id, r]));
         for (const listing of removed) {
             expect(keptById.get(listing.id)).toEqual(expect.objectContaining(listing));
@@ -290,6 +294,9 @@ describe('Migrations (scripts/migrate.js)', () => {
             return m && (m[1] !== r.state || (zipState(m[2]) && zipState(m[2]) !== r.state));
         });
         expect(misfiled).toEqual([]);
+        // Every listing is in the US: a US address, or one in Puerto Rico.
+        const abroad = await withDb(dbPath, (db) => all(db, "SELECT id, address FROM coffee_shops WHERE address NOT LIKE '%, USA' AND address NOT LIKE '%, Puerto Rico'"));
+        expect(abroad).toEqual([]);
         const afterFirst = digest([...rest, ...austin, ...juneau, ...boston]);
         expect(await appliedMigrations(dbPath)).toEqual(expect.arrayContaining([...appliedBefore, ...NEW_MIGRATIONS]));
         const remainingChains = await withDb(dbPath, (db) => all(db, "SELECT id FROM coffee_shops WHERE lower(name) LIKE '%starbucks%' OR lower(name) LIKE '%dunkin%'"));
@@ -408,7 +415,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
+                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
             ].sort());
             expect({ ...after, ledger: before.ledger }).toEqual(before);
             expect(migrate(dbPath, 'up')).toMatch(/No pending migrations/);
@@ -431,7 +438,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
+                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(after.keys).toEqual(before.keys);
@@ -456,7 +463,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION,
+                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(await columns(dbPath, 'idempotency_keys')).toContain('request_hash');

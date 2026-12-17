@@ -18,7 +18,8 @@
  *
  * Usage:
  *   node scripts/publish-approved.js (--postgres | --db <sqlite file>)
- *       [--write] [--offline] [--allow-duplicate <id>]... [--date YYYY-MM-DD]
+ *       [--write] [--offline] [--allow-duplicate <id>]... [--republish <id>]...
+ *       [--date YYYY-MM-DD]
  *       [--directory <sqlite file>] [--migrations-dir <dir>]
  *
  *   --postgres         read the production queue as the reviewer login
@@ -28,6 +29,9 @@
  *   --offline          skip the US Census geocoder; use ZIP centroids only
  *   --allow-duplicate  publish a new shop even though the state already has a
  *                      shop with the same name (repeatable)
+ *   --republish        plan again a submission an earlier migration marked
+ *                      published but that is not in the directory (listed
+ *                      under notApplied; repeatable)
  *   --directory        directory database (default data/coffee_shops.db); never
  *                      written: planning uses an up-to-date temporary copy
  *   --migrations-dir   where migrations live (default migrations/)
@@ -46,6 +50,7 @@ const { makeGeocoder } = require('../src/lib/geocoder');
 const {
     SOURCE_PREFIX, findPublishedIds, planPublication, migrationFileName, renderMigration,
 } = require('./lib/publication');
+const { sameLogin, reviewerLoginProblem } = require('./lib/reviewer-login');
 
 const ROOT = path.join(__dirname, '..');
 const ID_PATTERN = /^[1-9][0-9]{0,9}$/;
@@ -72,6 +77,7 @@ function parseCli(argv) {
                 write: { type: 'boolean' },
                 offline: { type: 'boolean' },
                 'allow-duplicate': { type: 'string', multiple: true },
+                republish: { type: 'string', multiple: true },
                 date: { type: 'string' },
                 directory: { type: 'string' },
                 'migrations-dir': { type: 'string' },
@@ -86,11 +92,16 @@ function parseCli(argv) {
     if ((v.db !== undefined) === Boolean(v.postgres)) {
         throw new UsageError('give exactly one of --postgres or --db <sqlite file>');
     }
-    const allow = new Set();
-    for (const raw of v['allow-duplicate'] || []) {
-        if (!ID_PATTERN.test(raw)) throw new UsageError(`--allow-duplicate needs a submission id, got ${JSON.stringify(raw)}`);
-        allow.add(Number(raw));
-    }
+    const ids = (flag) => {
+        const set = new Set();
+        for (const raw of v[flag] || []) {
+            if (!ID_PATTERN.test(raw)) throw new UsageError(`--${flag} needs a submission id, got ${JSON.stringify(raw)}`);
+            set.add(Number(raw));
+        }
+        return set;
+    };
+    const allow = ids('allow-duplicate');
+    const republish = ids('republish');
     const date = v.date || new Date().toISOString().slice(0, 10);
     if (!DATE_PATTERN.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
         throw new UsageError('--date must be YYYY-MM-DD');
@@ -100,6 +111,7 @@ function parseCli(argv) {
         write: Boolean(v.write),
         offline: Boolean(v.offline),
         allowDuplicates: allow,
+        republish,
         date,
         directory: path.resolve(v.directory || path.join(ROOT, 'data', 'coffee_shops.db')),
         migrationsDir: path.resolve(v['migrations-dir'] || path.join(ROOT, 'migrations')),
@@ -159,6 +171,7 @@ async function directoryReader(file) {
     const one = async (sql, params) => (await all(db, sql, params))[0] || null;
     return {
         getById: (id) => one('SELECT id, name, address, state, price_level, latitude, longitude FROM coffee_shops WHERE id = ?', [id]),
+        findBySource: (source) => one('SELECT id FROM coffee_shops WHERE source_file = ? LIMIT 1', [source]),
         findExact: (name, address) => one('SELECT id FROM coffee_shops WHERE lower(name) = lower(?) AND address = ? LIMIT 1', [name, address]),
         findByNameInState: (name, state) => one(
             'SELECT id, address FROM coffee_shops WHERE lower(name) = lower(?) AND state = ? ORDER BY id LIMIT 1', [name, state],
@@ -213,8 +226,8 @@ async function readPostgresQueue(env) {
     if (!databaseUrl) {
         throw new UsageError('--postgres needs REVIEW_DATABASE_URL (the reviewer login; never the app\'s DATABASE_URL)');
     }
-    if (env.DATABASE_URL && databaseUrl === env.DATABASE_URL) {
-        throw new RefusedError('REVIEW_DATABASE_URL is the same as DATABASE_URL (the API\'s login); use the reviewer login');
+    if (env.DATABASE_URL && sameLogin(databaseUrl, env.DATABASE_URL)) {
+        throw new RefusedError('REVIEW_DATABASE_URL is the same login as DATABASE_URL (the API\'s login); use the reviewer login');
     }
     const { Client } = require('pg');
     const { connectionOptions } = require('../src/queue/postgres-pool');
@@ -233,9 +246,14 @@ async function readPostgresQueue(env) {
         // Read-only by construction, whatever the login may do.
         await client.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY');
         await client.query('SET statement_timeout = 15000');
+        // The URL check above misses a host alias for the same server; the
+        // login's privileges don't (backend #36).
+        const problem = await reviewerLoginProblem(async (sql) => (await client.query(sql)).rows);
+        if (problem) throw new RefusedError(problem);
         const { rows } = await client.query(QUEUE_SQL);
         return rows.map(toRow);
     } catch (err) {
+        if (err instanceof RefusedError) throw err;
         throw new RefusedError(`reading the queue failed: ${err.message}`);
     } finally {
         await client.end().catch(() => {});
@@ -290,6 +308,7 @@ async function main(argv, env) {
             geocode,
             enums,
             allowDuplicates: opts.allowDuplicates,
+            republish: opts.republish,
         });
     } finally {
         await directory.close();
@@ -303,6 +322,7 @@ async function main(argv, env) {
         publish: plan.publish.map(summarize),
         held: plan.held,
         skipped: plan.skipped,
+        notApplied: plan.notApplied,
     };
 
     if (plan.publish.length && opts.write) {
@@ -317,6 +337,10 @@ async function main(argv, env) {
         result.next = 'Nothing to publish.';
     }
     print(result);
+    if (plan.notApplied.length) {
+        process.stderr.write(`warning: ${plan.notApplied.length} submission(s) marked published are not in the directory `
+            + `(${plan.notApplied.map((n) => n.id).join(', ')}); see notApplied\n`);
+    }
 }
 
 main(process.argv.slice(2), process.env).then(

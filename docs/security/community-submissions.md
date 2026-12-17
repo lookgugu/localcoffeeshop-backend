@@ -97,9 +97,10 @@ REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres
 REVIEW_DATABASE_URL=… npm run publish:approved -- --postgres --write
 ```
 
-1. Run it from a checkout of current `main`. It checks against the directory as it will be once deployed: a temporary copy of `data/coffee_shops.db` with every migration in `migrations/` applied by `scripts/migrate.js` (the tracked file only gets them at boot), so shops added by data migrations and earlier publications are visible. The file itself is never written. It connects to the queue as the reviewer login in a read-only session; never the app's `DATABASE_URL`.
+1. Run it from a checkout of current `main`. It checks against the directory as it will be once deployed: a temporary copy of `data/coffee_shops.db` with every migration in `migrations/` applied by `scripts/migrate.js` (the tracked file only gets them at boot), so shops added by data migrations and earlier publications are visible. The file itself is never written. It connects to the queue as the reviewer login in a read-only session; never the app's `DATABASE_URL`. It refuses a `REVIEW_DATABASE_URL` with the same user, host, port and database as `DATABASE_URL`, however it is spelled, and any login whose privileges are not exactly `lcs_reviewer`'s (the owner, a superuser, an `lcs_app` login), as the review CLI does (`scripts/lib/reviewer-login.js`).
 2. Read the plan. Each approved submission is **published**, **held** (with the reason) or **skipped**:
    - *skipped*: already published by an earlier migration, already listed with the same name and address, or an update the shop already matches.
+   - *notApplied*: marked published by an earlier migration, but not in the directory as published. A migration's guards can skip its row: an update whose shop changed before it merged, or a new shop whose state had no listings or that a later migration removed. An update is checked only if it is the latest published update to its shop. The run also prints a warning. Check each one; to publish it again, against the directory as it is now, re-run with `--republish <id>`. Otherwise it is reported on every run.
    - *held*: a second same-name new shop, or a second update to the same shop, in one run (the update waits for the next run, after the first merges); content differs from what was approved; unknown state; text that cannot go into a migration (control characters, or `-- migration:`, which `scripts/migrate.js` splits files on); an address that doesn't end in the state and a ZIP, or whose ZIP belongs to another state (`src/lib/zip-states.js`); a missing update target; a new shop in a state the directory has no listings for yet; no coordinates; or a **possible duplicate** (same name already in that state). Publish a checked duplicate with `--allow-duplicate <id>`; fix other holds by hand in a data migration, like the listing migrations.
 3. With `--write`, check the generated file against the reviewer email or `npm run review -- --postgres show <id>`, then open it as a data PR. **Nothing is live until that PR merges and deploys.**
 
@@ -110,7 +111,7 @@ What the migration does:
 - **Coordinates** are a US Census street match where one exists, otherwise the ZIP centroid (`src/lib/geocoder.js`); `--offline` uses ZIP centroids only. A submission with neither is held, so every published shop appears in Find Near Me.
 - **Addresses** are normalised to the directory's form (`street, City, ST 12345, USA`).
 - **Not published**: phone number, website and description have no column in `coffee_shops`.
-- **Record**: each published id gets a `-- published-submission: <id>` line in the migration header, and later runs skip it. The repository is the record, so closing an unmerged PR un-publishes; the queue's `approved` status is not changed.
+- **Record**: each published id gets a `-- published-submission: <id>` line in the migration header, and later runs skip it once they find it applied (otherwise it is reported under *notApplied*). The repository is the record, so closing an unmerged PR un-publishes; the queue's `approved` status is not changed.
 
 ## Deploy, migration and rollback
 

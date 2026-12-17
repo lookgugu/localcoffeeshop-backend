@@ -27,6 +27,7 @@ const path = require('path');
 const { parseArgs } = require('util');
 const sqlite3 = require('sqlite3');
 const { payloadDigest } = require('./lib/submission-digest');
+const { sameLogin, reviewerLoginProblem } = require('./lib/reviewer-login');
 
 const TRACKED_DB = path.join(__dirname, '..', 'data', 'coffee_shops.db');
 
@@ -227,8 +228,8 @@ function resolvePostgresConfig(env) {
     if (!databaseUrl) {
         throw new UsageError('--postgres needs REVIEW_DATABASE_URL (a login in the lcs_reviewer role; never the app\'s DATABASE_URL)');
     }
-    if (env.DATABASE_URL && databaseUrl === env.DATABASE_URL) {
-        throw new RefusedError('REVIEW_DATABASE_URL is the same as DATABASE_URL (the API\'s lcs_app login); use a separate lcs_reviewer login');
+    if (env.DATABASE_URL && sameLogin(databaseUrl, env.DATABASE_URL)) {
+        throw new RefusedError('REVIEW_DATABASE_URL is the same login as DATABASE_URL (the API\'s lcs_app login); use a separate lcs_reviewer login');
     }
     try {
         const { protocol } = new URL(databaseUrl);
@@ -472,35 +473,10 @@ async function postgresBackend({ databaseUrl, caCert }, { apply }) {
             }
             await this.requireReviewerLogin();
         },
-        /**
-         * Least privilege, checked rather than assumed: the login must hold
-         * exactly the reviewer's capabilities. A superuser, the table owner
-         * (doadmin, which ran the migrations) or an lcs_app member would hold
-         * more, so it is refused even though it could do the job.
-         */
+        /** Least privilege, checked rather than assumed: see scripts/lib/reviewer-login.js. */
         async requireReviewerLogin() {
-            const [p] = await q(`SELECT
-                current_user AS login,
-                has_table_privilege('shop_submissions', 'SELECT') AS read_submissions,
-                has_column_privilege('shop_submissions', 'status', 'UPDATE') AS update_status,
-                has_table_privilege('submission_reviews', 'SELECT') AS read_reviews,
-                has_table_privilege('submission_reviews', 'INSERT') AS append_reviews,
-                has_table_privilege('shop_submissions', 'INSERT') AS insert_submissions,
-                has_table_privilege('shop_submissions', 'DELETE') AS delete_submissions,
-                has_column_privilege('shop_submissions', 'name', 'UPDATE') AS update_content,
-                has_table_privilege('submission_reviews', 'UPDATE') AS update_reviews,
-                has_table_privilege('submission_reviews', 'DELETE') AS delete_reviews,
-                COALESCE(has_table_privilege(to_regclass('public.idempotency_keys'), 'SELECT'), false) AS read_idempotency`);
-            const missing = ['read_submissions', 'update_status', 'read_reviews', 'append_reviews'].filter((k) => !p[k]);
-            if (missing.length > 0) {
-                throw new RefusedError(`login ${JSON.stringify(p.login)} lacks lcs_reviewer privileges (${missing.join(', ')}); grant it the lcs_reviewer role`);
-            }
-            const excess = ['insert_submissions', 'delete_submissions', 'update_content', 'update_reviews', 'delete_reviews', 'read_idempotency']
-                .filter((k) => p[k]);
-            if (excess.length > 0) {
-                throw new RefusedError(`login ${JSON.stringify(p.login)} has more than lcs_reviewer privileges (${excess.join(', ')}); `
-                    + 'use a dedicated reviewer login, never the owner, a superuser or the app\'s lcs_app login');
-            }
+            const problem = await reviewerLoginProblem(q);
+            if (problem) throw new RefusedError(problem);
         },
         async list(status, limit) {
             const rows = status === 'all'

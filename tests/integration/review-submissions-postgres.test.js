@@ -159,7 +159,7 @@ describePg('scripts/review-submissions.js --postgres', () => {
             const url = loginUrl(pg.url, logins.reviewer.name);
             const res = cli(['--postgres', 'list'], envFor(url, { DATABASE_URL: url }));
             expect(res.status).toBe(1);
-            expect(res.stderr).toMatch(/same as DATABASE_URL/);
+            expect(res.stderr).toMatch(/same login as DATABASE_URL/);
         });
 
         it('rejects --db together with --postgres', () => {

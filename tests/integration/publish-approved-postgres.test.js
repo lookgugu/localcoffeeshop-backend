@@ -133,6 +133,18 @@ describePg('scripts/publish-approved.js --postgres', () => {
         expect(none.stderr).toMatch(/--postgres needs REVIEW_DATABASE_URL/);
         const same = cli(args(), envFor(loginUrl(pg.url), { DATABASE_URL: loginUrl(pg.url) }));
         expect(same.status).toBe(1);
-        expect(same.stderr).toMatch(/same as DATABASE_URL/);
+        expect(same.stderr).toMatch(/same login as DATABASE_URL/);
+        // The same login spelled differently (backend #36).
+        const variant = cli(args(), envFor(`${loginUrl(pg.url)}${loginUrl(pg.url).includes('?') ? '&' : '?'}sslmode=disable`,
+            { DATABASE_URL: loginUrl(pg.url) }));
+        expect(variant.status).toBe(1);
+        expect(variant.stderr).toMatch(/same login as DATABASE_URL/);
+    });
+
+    it('refuses a login with more than reviewer privileges, such as the owner (backend #36)', () => {
+        const res = cli(args(), envFor(pg.url));
+        expect(res.status).toBe(1);
+        expect(res.stderr).toMatch(/has more than lcs_reviewer privileges/);
+        expect(res.stdout).toBe('');
     });
 });

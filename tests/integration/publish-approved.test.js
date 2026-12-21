@@ -437,6 +437,80 @@ VALUES (5000, 'Late Added', '50 Late St, Austin, TX 78702, USA', '', 'TX', 'late
             expect(out.held.find((h) => h.id === 51).reason).toMatch(/submission 50 already updates shop 1 in this run/);
         });
 
+        // Backend #36 finding 4: a migration's guard can skip a row it was written for.
+        // The marker alone must not make that submission count as published.
+        it('reports an update whose guard skipped it, and --republish plans it against the shop as it is now', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // #6: shop 2 "Old Name Cafe" → "New Name Cafe"
+            // Applies first (sorts earlier): the shop changes before #6's migration, so its guard misses.
+            fs.writeFileSync(path.join(c.migrations, '20990100_01_rename_shop_2.sql'), `-- migration:up
+UPDATE coffee_shops SET name = 'Renamed First' WHERE id = 2;`);
+            const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02']);
+            expect(res.status).toBe(0);
+            expect(res.json.notApplied).toEqual([{ id: 6, kind: 'update', name: 'New Name Cafe',
+                reason: expect.stringMatching(/shop 2 is "Renamed First".*guard did not match.*--republish 6$/) }]);
+            expect(res.json.skipped.map((s) => s.id)).not.toContain(6);
+            expect(res.json.publish).toEqual([]);
+            expect(res.stderr).toMatch(/warning: 1 submission\(s\) marked published are not in the directory \(6\)/);
+
+            const again = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02',
+                '--republish', '6', '--write']);
+            expect(again.status).toBe(0);
+            expect(again.json.notApplied).toEqual([]);
+            expect(again.json.publish.map((p) => p.id)).toEqual([6]);
+            const sql = fs.readFileSync(path.join(c.migrations, '20990102_01_publish_community_submissions.sql'), 'utf8');
+            expect(sql).toMatch(/WHERE id = 2 AND name = 'Renamed First'/);
+
+            // Once that applies, #6 counts as published again.
+            const after = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-03']);
+            expect(after.json.notApplied).toEqual([]);
+            expect(after.json.skipped).toContainEqual({ id: 6, reason: 'already published by a migration in this repository' });
+            expect(after.stderr).toBe('');
+        });
+
+        it('reports a new shop whose migration added nothing', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // #1: new shop in ME
+            // Applies first: ME has no listings left, so #1's state guard drops the insert.
+            fs.writeFileSync(path.join(c.migrations, '20990100_01_remove_maine.sql'), `-- migration:up
+DELETE FROM coffee_shops WHERE state = 'ME';`);
+            const out = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02']).json;
+            expect(out.notApplied).toEqual([{ id: 1, kind: 'create', name: 'Restart Proof Roasters',
+                reason: expect.stringMatching(/no such shop: its migration skipped the row.*--republish 1$/) }]);
+            expect(out.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([2, 6]);
+        });
+
+        it('checks only the latest published update to a shop', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // #6: shop 2 → "New Name Cafe"
+            await addApproved(c.db, [
+                submission(31, 'update', { target_shop_id: 2, name: 'Newest Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            expect(run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02', '--write']).status).toBe(0);
+            const out = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-03']).json;
+            expect(out.notApplied).toEqual([]);
+            expect(out.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6, 31]);
+        });
+
+        it('checks the update published last, even when it has the lower id', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // #6: shop 2 → "New Name Cafe"
+            await addApproved(c.db, [
+                submission(31, 'update', { target_shop_id: 2, name: 'Newest Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            expect(run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02', '--write']).status).toBe(0);
+            // An older submission, approved after #31 was published, renames the shop again.
+            await addApproved(c.db, [
+                submission(25, 'update', { target_shop_id: 2, name: 'Later Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-03', '--write']);
+            expect(res.status).toBe(0);
+            expect(res.json.publish.map((p) => p.id)).toEqual([25]);
+            const out = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-04']).json;
+            expect(out.notApplied).toEqual([]);
+            expect(out.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6, 25, 31]);
+        });
+
         it('leaves the directory file and its directory untouched (works on a temporary copy)', () => {
             const c = caseDir();
             const dir = path.dirname(c.db);
@@ -453,6 +527,7 @@ VALUES (5000, 'Late Added', '50 Late St, Austin, TX 78702, USA', '', 'TX', 'late
         const c = caseDir();
         expect(run(['--db', c.db, '--postgres']).status).toBe(2);
         expect(run([...args(c), '--allow-duplicate', 'abc']).status).toBe(2);
+        expect(run([...args(c), '--republish', '0']).status).toBe(2);
         expect(run([...args(c).filter((a) => a !== DATE && a !== '--date'), '--date', '12/12/2026']).status).toBe(2);
         const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2026-01-01', '--write']);
         expect(res.status).toBe(1);

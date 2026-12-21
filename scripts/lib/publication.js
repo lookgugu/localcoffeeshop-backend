@@ -11,6 +11,9 @@
  * submission gets a `-- published-submission: <id>` line in its migration's
  * header, and every new shop row gets source_file 'community_submission:<id>'.
  * A later run skips those ids, and closing an unmerged PR un-publishes.
+ * A marker only says a migration was written: a later run checks that the
+ * migration really took effect (its guards can skip a row) and reports any
+ * that didn't as `notApplied`, to be published again with --republish.
  *
  * Submitted text reaches SQL only as single-quoted literals. Text that would
  * break the migration runner (it splits whole files on "-- migration:up|down")
@@ -33,12 +36,20 @@ const FILE_SUFFIX = 'publish_community_submissions.sql';
 
 class UnsafeValueError extends Error {}
 
-/** Submission ids already published by a migration in `dir`. */
+/**
+ * Submission ids already published by a migration in `dir`, in the order the
+ * migrations apply (file name order, as scripts/migrate.js runs them). An id
+ * published again (--republish) moves to its latest place.
+ */
 function findPublishedIds(dir) {
     const ids = new Set();
-    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql'))) {
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
         const text = fs.readFileSync(path.join(dir, file), 'utf8');
-        for (const m of text.matchAll(MARKER_PATTERN)) ids.add(Number(m[1]));
+        for (const m of text.matchAll(MARKER_PATTERN)) {
+            const id = Number(m[1]);
+            ids.delete(id);
+            ids.add(id);
+        }
     }
     return ids;
 }
@@ -77,6 +88,30 @@ function normalizeAddress(address, state, enums) {
     return null;
 }
 
+/**
+ * Why a submission marked published is not in the directory as published, or
+ * null if it is. A create is in if its row (or a same-name, same-address shop,
+ * which its guard defers to) exists; an update is in if the shop has its name
+ * and address. Only the latest published update to a shop is checked: a later
+ * one replaces what the earlier one set.
+ */
+async function unappliedReason(row, directory, enums, latestUpdate) {
+    const address = normalizeAddress(row.address, row.state, enums);
+    if (!address) return null; // never publishable, so never written
+    if (row.kind === 'create') {
+        if (await directory.findBySource(`${SOURCE_PREFIX}${row.id}`)) return null;
+        if (await directory.findExact(row.name, address)) return null;
+        return 'marked published, but the directory has no such shop: its migration skipped the row '
+            + '(a guard did not match) or a later migration removed it';
+    }
+    if (latestUpdate.get(row.target_shop_id) !== row.id) return null;
+    const target = await directory.getById(row.target_shop_id);
+    if (!target) return `marked published, but shop ${row.target_shop_id} is no longer in the directory`;
+    if (target.name === row.name && target.address === address) return null;
+    return `marked published, but shop ${target.id} is ${JSON.stringify(target.name)} at ${JSON.stringify(target.address)}: `
+        + 'its migration\'s guard did not match (the shop changed first), or a later change replaced it';
+}
+
 const isoDate = (epochSeconds) => new Date(Number(epochSeconds) * 1000).toISOString().slice(0, 10);
 
 /**
@@ -85,17 +120,29 @@ const isoDate = (epochSeconds) => new Date(Number(epochSeconds) * 1000).toISOStr
  * @param {Object} input
  * @param {Object[]} input.rows Approved submissions, each with `review`
  *   ({ new_status, reviewer, payload_sha256, decided_at } or null)
- * @param {Set<number>} input.published Ids already published (findPublishedIds)
- * @param {Object} input.directory { getById, findExact, findByNameInState } over coffee_shops
+ * @param {Set<number>} input.published Ids already published, in migration order (findPublishedIds)
+ * @param {Object} input.directory { getById, findExact, findBySource, findByNameInState, hasListingsInState } over coffee_shops
  * @param {(address: string) => Promise<{latitude, longitude, source}|null>} input.geocode
  * @param {Object} input.enums src/enums.js
  * @param {Set<number>} [input.allowDuplicates] Ids to publish despite a same-name shop in the state
- * @returns {Promise<{ publish: Object[], held: Object[], skipped: Object[] }>}
+ * @param {Set<number>} [input.republish] Ids marked published but not applied, to plan again
+ * @returns {Promise<{ publish: Object[], held: Object[], skipped: Object[], notApplied: Object[] }>}
  */
-async function planPublication({ rows, published, directory, geocode, enums, allowDuplicates = new Set() }) {
+async function planPublication({
+    rows, published, directory, geocode, enums, allowDuplicates = new Set(), republish = new Set(),
+}) {
     const publish = [];
     const held = [];
     const skipped = [];
+    const notApplied = [];
+    // shop id -> the update submission whose migration applies last. That is
+    // migration order, not id order: an older submission can be approved later.
+    const latestUpdate = new Map();
+    const rowsById = new Map(rows.map((row) => [row.id, row]));
+    for (const id of published) {
+        const row = rowsById.get(id);
+        if (row && row.kind === 'update') latestUpdate.set(row.target_shop_id, row.id);
+    }
     const hold = (row, reason) => held.push({ id: row.id, kind: row.kind, name: row.name, reason });
     // Within one run the directory doesn't show what this run will add or
     // change, so track it: same-name creates per state, updates per shop.
@@ -104,8 +151,18 @@ async function planPublication({ rows, published, directory, geocode, enums, all
 
     for (const row of rows) {
         if (published.has(row.id)) {
-            skipped.push({ id: row.id, reason: 'already published by a migration in this repository' });
-            continue;
+            // A marker alone isn't proof: a migration's guard can skip the row (backend #36).
+            const reason = await unappliedReason(row, directory, enums, latestUpdate);
+            if (!reason) {
+                skipped.push({ id: row.id, reason: 'already published by a migration in this repository' });
+                continue;
+            }
+            if (!republish.has(row.id)) {
+                notApplied.push({ id: row.id, kind: row.kind, name: row.name,
+                    reason: `${reason}; check it, then publish it again with --republish ${row.id}` });
+                continue;
+            }
+            // --republish: plan it again like a new approval, against the directory as it is now.
         }
         const review = row.review;
         if (!review || review.new_status !== 'approved') {
@@ -223,7 +280,7 @@ async function planPublication({ rows, published, directory, geocode, enums, all
         plannedTargets.set(row.target_shop_id, row.id);
         publish.push({ ...base, priceLevel, point, target });
     }
-    return { publish, held, skipped };
+    return { publish, held, skipped, notApplied };
 }
 
 /**

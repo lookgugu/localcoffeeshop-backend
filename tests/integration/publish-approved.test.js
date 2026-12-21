@@ -492,6 +492,25 @@ DELETE FROM coffee_shops WHERE state = 'ME';`);
             expect(out.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6, 31]);
         });
 
+        it('checks the update published last, even when it has the lower id', async () => {
+            const c = caseDir();
+            expect(run(args(c, ['--write'])).status).toBe(0); // #6: shop 2 → "New Name Cafe"
+            await addApproved(c.db, [
+                submission(31, 'update', { target_shop_id: 2, name: 'Newest Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            expect(run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-02', '--write']).status).toBe(0);
+            // An older submission, approved after #31 was published, renames the shop again.
+            await addApproved(c.db, [
+                submission(25, 'update', { target_shop_id: 2, name: 'Later Name', address: '1 Main St, Austin, Texas 78701', state: 'TX' }),
+            ]);
+            const res = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-03', '--write']);
+            expect(res.status).toBe(0);
+            expect(res.json.publish.map((p) => p.id)).toEqual([25]);
+            const out = run(['--db', c.db, '--directory', c.db, '--migrations-dir', c.migrations, '--offline', '--date', '2099-01-04']).json;
+            expect(out.notApplied).toEqual([]);
+            expect(out.skipped.filter((s) => /already published/.test(s.reason)).map((s) => s.id)).toEqual([1, 2, 6, 25, 31]);
+        });
+
         it('leaves the directory file and its directory untouched (works on a temporary copy)', () => {
             const c = caseDir();
             const dir = path.dirname(c.db);

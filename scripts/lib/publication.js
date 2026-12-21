@@ -36,12 +36,20 @@ const FILE_SUFFIX = 'publish_community_submissions.sql';
 
 class UnsafeValueError extends Error {}
 
-/** Submission ids already published by a migration in `dir`. */
+/**
+ * Submission ids already published by a migration in `dir`, in the order the
+ * migrations apply (file name order, as scripts/migrate.js runs them). An id
+ * published again (--republish) moves to its latest place.
+ */
 function findPublishedIds(dir) {
     const ids = new Set();
-    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql'))) {
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
         const text = fs.readFileSync(path.join(dir, file), 'utf8');
-        for (const m of text.matchAll(MARKER_PATTERN)) ids.add(Number(m[1]));
+        for (const m of text.matchAll(MARKER_PATTERN)) {
+            const id = Number(m[1]);
+            ids.delete(id);
+            ids.add(id);
+        }
     }
     return ids;
 }
@@ -112,7 +120,7 @@ const isoDate = (epochSeconds) => new Date(Number(epochSeconds) * 1000).toISOStr
  * @param {Object} input
  * @param {Object[]} input.rows Approved submissions, each with `review`
  *   ({ new_status, reviewer, payload_sha256, decided_at } or null)
- * @param {Set<number>} input.published Ids already published (findPublishedIds)
+ * @param {Set<number>} input.published Ids already published, in migration order (findPublishedIds)
  * @param {Object} input.directory { getById, findExact, findBySource, findByNameInState, hasListingsInState } over coffee_shops
  * @param {(address: string) => Promise<{latitude, longitude, source}|null>} input.geocode
  * @param {Object} input.enums src/enums.js
@@ -127,11 +135,13 @@ async function planPublication({
     const held = [];
     const skipped = [];
     const notApplied = [];
-    const latestUpdate = new Map(); // shop id -> highest published update submission id
-    for (const row of rows) {
-        if (row.kind === 'update' && published.has(row.id) && !(latestUpdate.get(row.target_shop_id) > row.id)) {
-            latestUpdate.set(row.target_shop_id, row.id);
-        }
+    // shop id -> the update submission whose migration applies last. That is
+    // migration order, not id order: an older submission can be approved later.
+    const latestUpdate = new Map();
+    const rowsById = new Map(rows.map((row) => [row.id, row]));
+    for (const id of published) {
+        const row = rowsById.get(id);
+        if (row && row.kind === 'update') latestUpdate.set(row.target_shop_id, row.id);
     }
     const hold = (row, reason) => held.push({ id: row.id, kind: row.kind, name: row.name, reason });
     // Within one run the directory doesn't show what this run will add or

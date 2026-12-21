@@ -81,6 +81,18 @@ describe('findPublishedIds', () => {
             fs.rmSync(dir, { recursive: true, force: true });
         }
     });
+
+    it('lists ids in migration order, a republished id at its latest place', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pub-ids-'));
+        try {
+            fs.writeFileSync(path.join(dir, '20990102_01_b.sql'), '-- published-submission: 10 update of shop 2\n-- published-submission: 20 create');
+            fs.writeFileSync(path.join(dir, '20990101_01_a.sql'), '-- published-submission: 30 update of shop 2');
+            fs.writeFileSync(path.join(dir, '20990103_01_c.sql'), '-- published-submission: 10 update of shop 2');
+            expect([...findPublishedIds(dir)]).toEqual([30, 20, 10]);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });
 
 describe('renderMigration', () => {

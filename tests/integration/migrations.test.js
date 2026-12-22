@@ -29,6 +29,8 @@ const JUNEAU_MIGRATION = '20261129_01_add_juneau_independent_shops.sql';
 const JUNEAU_SOURCE = 'juneau_independents_2026-11.web';
 const STATES_MIGRATION = '20261215_01_fix_misparsed_states.sql';
 const NON_US_MIGRATION = '20261215_02_remove_non_us_and_test_listings.sql';
+const LA_SEATTLE_MIGRATION = '20261222_01_add_la_seattle_independent_shops.sql';
+const LA_SEATTLE_SOURCE = 'la_seattle_independents_2026-12.mcp';
 const FOSSIL = { id: 6570, from: '1003 Main St, Fossil, OR 84057, USA', to: '1003 Main St, Fossil, OR 97830, USA' };
 const NEW_MIGRATIONS = [
     '20261017_01_create_shop_submissions.sql',
@@ -43,16 +45,18 @@ const NEW_MIGRATIONS = [
     BOSTON_ROASTERS_MIGRATION,
     STATES_MIGRATION,
     NON_US_MIGRATION,
+    LA_SEATTLE_MIGRATION,
 ];
 
-/** Rows added by the Greater Boston roasters, Austin and Juneau migrations, and every other row. */
+/** Rows added by the Greater Boston roasters, Austin, Juneau and LA/Seattle migrations, and every other row. */
 async function splitAdded(dbPath) {
     const rows = await publishedRows(dbPath);
-    const sources = new Set([BOSTON_ROASTERS_SOURCE, AUSTIN_SOURCE, JUNEAU_SOURCE]);
+    const sources = new Set([BOSTON_ROASTERS_SOURCE, AUSTIN_SOURCE, JUNEAU_SOURCE, LA_SEATTLE_SOURCE]);
     return {
         boston: rows.filter((r) => r.source_file === BOSTON_ROASTERS_SOURCE),
         austin: rows.filter((r) => r.source_file === AUSTIN_SOURCE),
         juneau: rows.filter((r) => r.source_file === JUNEAU_SOURCE),
+        laSeattle: rows.filter((r) => r.source_file === LA_SEATTLE_SOURCE),
         rest: rows.filter((r) => !sources.has(r.source_file)),
     };
 }
@@ -185,7 +189,7 @@ describe('Migrations (scripts/migrate.js)', () => {
         ]);
     });
 
-    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, fixes misread states, removes non-US and test listings, reapply is a no-op', async () => {
+    it('existing database (copy of data/coffee_shops.db): removes only duplicate copies, non-coffee listings, Starbucks and Dunkin listings, adds the Greater Boston roasters and the Austin and Juneau independents, fixes misread states, removes non-US and test listings, adds the LA and Seattle independents, reapply is a no-op', async () => {
         const dbPath = path.join(tmp, 'existing.db');
         fs.copyFileSync(TRACKED_DB, dbPath);
         const rowsBefore = await publishedRows(dbPath);
@@ -234,9 +238,9 @@ describe('Migrations (scripts/migrate.js)', () => {
         migrate(dbPath, 'up');
 
         // The roasters migration adds 23 MA listings, the Austin migration 6 TX listings and the Juneau
-        // migration 5 AK listings, each with coordinates and in the search index; every other row is
-        // exactly what the removals leave.
-        const { boston, austin, juneau, rest } = await splitAdded(dbPath);
+        // migration 5 AK listings, the LA/Seattle migration 9 CA and 16 WA listings, each with coordinates
+        // and in the search index; every other row is exactly what the removals leave.
+        const { boston, austin, juneau, laSeattle, rest } = await splitAdded(dbPath);
         expect(digest(rest)).toEqual(before);
         expect(boston.map((r) => r.name)).toEqual([
             "Boston's Best Coffee Roasters",
@@ -278,12 +282,30 @@ describe('Migrations (scripts/migrate.js)', () => {
         // Street-level coordinates, all within the Juneau road system (not the 99801 ZIP centroid on the icefield).
         const offRoad = await withDb(dbPath, (db) => all(db, 'SELECT id FROM coffee_shops WHERE source_file = ? AND NOT (latitude BETWEEN 58.29 AND 58.38 AND longitude BETWEEN -134.59 AND -134.40)', [JUNEAU_SOURCE]));
         expect(offRoad).toEqual([]);
-        const unplaced = await withDb(dbPath, (db) => all(db, 'SELECT id FROM coffee_shops WHERE source_file IN (?, ?, ?) AND (latitude IS NULL OR longitude IS NULL)', [BOSTON_ROASTERS_SOURCE, AUSTIN_SOURCE, JUNEAU_SOURCE]));
+        expect(laSeattle.map((r) => r.name)).toEqual([
+            "Marie's Coffee & Deli", 'Cafe de Leche', 'Unincorporated Coffee Roasters (Eagle Rock)', 'Cafe Los Feliz', 'Coffee Memes',
+            'Harun Coffee', 'Handles Coffee', 'Bru Coffeebar', 'Aroma Coffee & Tea',
+            'Alki Coffee Co.', 'Zeitgeist Coffee', "Valentina's Café", 'Caffe Vita (Fremont)', 'Mas Café', 'Cafe Solstice', 'Cafe Javasti',
+            'QED Coffee', 'Eastlake Coffee & Cafe', 'The Birdhouse', 'Caffe Fiore Sunset Hill', 'Uptown Espresso - Junction',
+            'Herkimer Coffee - Ravenna', 'Bulldog News & Cafe', 'Victrola Coffee Roasters - 15th Ave', 'Diva Espresso - Broadview',
+        ]);
+        expect(laSeattle.every((r) => (r.state === 'CA' && /, (Los Angeles|Studio City), CA 9\d{4}, USA$/.test(r.address))
+            || (r.state === 'WA' && /, Seattle, WA 981\d{2}, USA$/.test(r.address)))).toBe(true);
+        // Street-level coordinates, each shop on its own point and inside its city's area.
+        const laSeattlePoints = await withDb(dbPath, (db) => all(db, 'SELECT DISTINCT latitude, longitude FROM coffee_shops WHERE source_file = ?', [LA_SEATTLE_SOURCE]));
+        expect(laSeattlePoints).toHaveLength(25);
+        const outside = await withDb(dbPath, (db) => all(db, `SELECT id FROM coffee_shops WHERE source_file = ? AND NOT (
+            (state = 'CA' AND latitude BETWEEN 33.9 AND 34.2 AND longitude BETWEEN -118.5 AND -118.1)
+            OR (state = 'WA' AND latitude BETWEEN 47.49 AND 47.74 AND longitude BETWEEN -122.44 AND -122.24))`, [LA_SEATTLE_SOURCE]));
+        expect(outside).toEqual([]);
+        const unplaced = await withDb(dbPath, (db) => all(db, 'SELECT id FROM coffee_shops WHERE source_file IN (?, ?, ?, ?) AND (latitude IS NULL OR longitude IS NULL)', [BOSTON_ROASTERS_SOURCE, AUSTIN_SOURCE, JUNEAU_SOURCE, LA_SEATTLE_SOURCE]));
         expect(unplaced).toEqual([]);
         const search = (term) => withDb(dbPath, (db) => all(db, `SELECT c.name FROM coffee_shops c JOIN coffee_shops_fts f ON c.id = f.rowid WHERE coffee_shops_fts MATCH '${term}'`));
         expect(await search('slacktide')).toEqual([{ name: 'SlackTide Coffee Roasters' }]);
         expect(await search('flightpath')).toEqual([{ name: 'Flightpath Coffeehouse' }]);
         expect(await search('coppa juneau')).toEqual([{ name: 'Coppa' }]);
+        expect(await search('zeitgeist')).toEqual([{ name: 'Zeitgeist Coffee' }]);
+        expect(await search('harun degnan')).toEqual([{ name: 'Harun Coffee' }]);
         // Fossil's corrected ZIP is searchable, and the index has no entry left for the old one.
         expect(await search('fossil 97830')).toEqual([{ name: 'Espresso Yourself' }]);
         expect(await search('fossil 84057')).toEqual([]);
@@ -297,7 +319,7 @@ describe('Migrations (scripts/migrate.js)', () => {
         // Every listing is in the US: a US address, or one in Puerto Rico.
         const abroad = await withDb(dbPath, (db) => all(db, "SELECT id, address FROM coffee_shops WHERE address NOT LIKE '%, USA' AND address NOT LIKE '%, Puerto Rico'"));
         expect(abroad).toEqual([]);
-        const afterFirst = digest([...rest, ...austin, ...juneau, ...boston]);
+        const afterFirst = digest([...rest, ...austin, ...juneau, ...boston, ...laSeattle]);
         expect(await appliedMigrations(dbPath)).toEqual(expect.arrayContaining([...appliedBefore, ...NEW_MIGRATIONS]));
         const remainingChains = await withDb(dbPath, (db) => all(db, "SELECT id FROM coffee_shops WHERE lower(name) LIKE '%starbucks%' OR lower(name) LIKE '%dunkin%'"));
         expect(remainingChains).toEqual([]);
@@ -415,7 +437,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
+                ...before.ledger.map((r) => r.name), DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION, LA_SEATTLE_MIGRATION,
             ].sort());
             expect({ ...after, ledger: before.ledger }).toEqual(before);
             expect(migrate(dbPath, 'up')).toMatch(/No pending migrations/);
@@ -438,7 +460,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
+                ...before.ledger.map((r) => r.name), REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION, LA_SEATTLE_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(after.keys).toEqual(before.keys);
@@ -463,7 +485,7 @@ describe('Migrations (scripts/migrate.js)', () => {
             migrate(dbPath, 'up');
             const after = await snapshot(dbPath);
             expect(after.ledger.map((r) => r.name)).toEqual([
-                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION,
+                ...before.ledger.map((r) => r.name), '20261017_02_idempotency_request_hash.sql', REVIEWS_MIGRATION, DEDUP_MIGRATION, CLEANUP_MIGRATION, STARBUCKS_MIGRATION, DUNKIN_MIGRATION, AUSTIN_MIGRATION, JUNEAU_MIGRATION, BOSTON_ROASTERS_MIGRATION, STATES_MIGRATION, NON_US_MIGRATION, LA_SEATTLE_MIGRATION,
             ].sort());
             expect(after.submissions).toEqual(before.submissions);
             expect(await columns(dbPath, 'idempotency_keys')).toContain('request_hash');

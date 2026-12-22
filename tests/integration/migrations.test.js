@@ -238,7 +238,7 @@ describe('Migrations (scripts/migrate.js)', () => {
         migrate(dbPath, 'up');
 
         // The roasters migration adds 23 MA listings, the Austin migration 6 TX listings and the Juneau
-        // migration 5 AK listings, the LA/Seattle migration 9 CA and 16 WA listings, each with coordinates
+        // migration 5 AK listings, the LA/Seattle migration 11 CA and 17 WA listings, each with coordinates
         // and in the search index; every other row is exactly what the removals leave.
         const { boston, austin, juneau, laSeattle, rest } = await splitAdded(dbPath);
         expect(digest(rest)).toEqual(before);
@@ -284,16 +284,17 @@ describe('Migrations (scripts/migrate.js)', () => {
         expect(offRoad).toEqual([]);
         expect(laSeattle.map((r) => r.name)).toEqual([
             "Marie's Coffee & Deli", 'Cafe de Leche', 'Unincorporated Coffee Roasters (Eagle Rock)', 'Cafe Los Feliz', 'Coffee Memes',
-            'Harun Coffee', 'Handles Coffee', 'Bru Coffeebar', 'Aroma Coffee & Tea',
+            'Harun Coffee', 'Handles Coffee', 'Bru Coffeebar', 'Aroma Coffee & Tea', 'Ora', 'Solar de Cahuenga',
             'Alki Coffee Co.', 'Zeitgeist Coffee', "Valentina's Café", 'Caffe Vita (Fremont)', 'Mas Café', 'Cafe Solstice', 'Cafe Javasti',
             'QED Coffee', 'Eastlake Coffee & Cafe', 'The Birdhouse', 'Caffe Fiore Sunset Hill', 'Uptown Espresso - Junction',
             'Herkimer Coffee - Ravenna', 'Bulldog News & Cafe', 'Victrola Coffee Roasters - 15th Ave', 'Diva Espresso - Broadview',
+            'Turtle Coffee',
         ]);
         expect(laSeattle.every((r) => (r.state === 'CA' && /, (Los Angeles|Studio City), CA 9\d{4}, USA$/.test(r.address))
             || (r.state === 'WA' && /, Seattle, WA 981\d{2}, USA$/.test(r.address)))).toBe(true);
         // Street-level coordinates, each shop on its own point and inside its city's area.
         const laSeattlePoints = await withDb(dbPath, (db) => all(db, 'SELECT DISTINCT latitude, longitude FROM coffee_shops WHERE source_file = ?', [LA_SEATTLE_SOURCE]));
-        expect(laSeattlePoints).toHaveLength(25);
+        expect(laSeattlePoints).toHaveLength(28);
         const outside = await withDb(dbPath, (db) => all(db, `SELECT id FROM coffee_shops WHERE source_file = ? AND NOT (
             (state = 'CA' AND latitude BETWEEN 33.9 AND 34.2 AND longitude BETWEEN -118.5 AND -118.1)
             OR (state = 'WA' AND latitude BETWEEN 47.49 AND 47.74 AND longitude BETWEEN -122.44 AND -122.24))`, [LA_SEATTLE_SOURCE]));

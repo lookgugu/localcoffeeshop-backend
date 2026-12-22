@@ -1,9 +1,9 @@
 -- Migration: Add independent coffee shops in Los Angeles and Seattle
 -- Created: 2026-12-22
 --
--- Backend #34: Los Angeles and Seattle are under-covered. This adds 25
--- independent shops the directory was missing: 9 in Los Angeles (central and
--- northeast LA, Leimert Park and Studio City) and 16 in Seattle.
+-- Backend #34: Los Angeles and Seattle are under-covered. This adds 28
+-- independent shops the directory was missing: 11 in Los Angeles (central and
+-- northeast LA, Hollywood, Leimert Park and Studio City) and 17 in Seattle.
 --
 -- They came from the augmentedcraft "find_independent_coffee_shops_and_roasters"
 -- tool on 2026-12-22: Seattle, WA, and two Los Angeles searches ("Silver Lake,
@@ -19,11 +19,20 @@
 -- its ordering page and UW Alumni listing) and Caffe Fiore as "Fiore Sunset
 -- Hill". Harun Coffee closed and reopened in January 2026.
 --
+-- Three shops the tool returned without a street address were found by web
+-- search: Ora at 4331 Degnan Blvd (its Toast ordering page; the tool placed it
+-- in Silver Lake, but it is in Leimert Park, formerly Hot and Cool Cafe),
+-- Solar de Cahuenga at 1847 N Cahuenga Blvd (Hollywood Partnership, LAist)
+-- and Turtle Coffee at 813 5th Ave N (the listing with recent reviews; others
+-- give 9000 Holman Rd NW, marked permanently closed, 8102 Greenwood Ave N and
+-- 14313 Aurora Ave).
+--
 -- Not added:
 --   already listed: Ondo Coffee (as Ondo Coffee Co.), Lula Coffee (as Lula
 --     Coffee Co at 4451 California Ave SW), Herkimer Coffee Phinney Ridge,
 --     Lighthouse Roasters;
---   no street address: Turtle Coffee, Cycleway Coffee, Solar de Cahuenga, Ora;
+--   no street address from the tool, and not confirmed by search: Cycleway
+--     Coffee (possibly a pick-up counter at 735 S Figueroa St, FIGat7th);
 --   status not confirmed: Ten Forward Coffee and Tea Lounge (1635 Vine St is
 --     now listed as Float Hollywood), Janta (announced, not confirmed open),
 --     E.T.G. Coffee (temporarily closed in 2021, nothing since), Van Gogh
@@ -62,7 +71,9 @@ FROM (VALUES
     ('Harun Coffee', '4336 Degnan Blvd, Los Angeles, CA 90008, USA', 34.00532, -118.33139),
     ('Handles Coffee', '4459 W Sunset Blvd, Los Angeles, CA 90027, USA', 34.09782, -118.28646),
     ('Bru Coffeebar', '1866 N Vermont Ave, Los Angeles, CA 90027, USA', 34.10482, -118.29171),
-    ('Aroma Coffee & Tea', '4360 Tujunga Ave, Studio City, CA 91604, USA', 34.14936, -118.37891)
+    ('Aroma Coffee & Tea', '4360 Tujunga Ave, Studio City, CA 91604, USA', 34.14936, -118.37891),
+    ('Ora', '4331 Degnan Blvd, Los Angeles, CA 90008, USA', 34.00542, -118.33152),
+    ('Solar de Cahuenga', '1847 N Cahuenga Blvd, Los Angeles, CA 90028, USA', 34.10478, -118.3302)
 ) AS v
 WHERE NOT EXISTS (
     SELECT 1 FROM coffee_shops c WHERE lower(c.name) = lower(v.column1) AND c.address = v.column2
@@ -87,7 +98,8 @@ FROM (VALUES
     ('Herkimer Coffee - Ravenna', '5611 University Way NE, Seattle, WA 98105, USA', 47.66964, -122.31311),
     ('Bulldog News & Cafe', '4208 University Way NE, Seattle, WA 98105, USA', 47.65848, -122.31312),
     ('Victrola Coffee Roasters - 15th Ave', '411 15th Ave E, Seattle, WA 98112, USA', 47.62222, -122.31273),
-    ('Diva Espresso - Broadview', '10555 Greenwood Ave N, Seattle, WA 98133, USA', 47.7056, -122.35554)
+    ('Diva Espresso - Broadview', '10555 Greenwood Ave N, Seattle, WA 98133, USA', 47.7056, -122.35554),
+    ('Turtle Coffee', '813 5th Ave N, Seattle, WA 98109, USA', 47.62643, -122.34764)
 ) AS v
 WHERE NOT EXISTS (
     SELECT 1 FROM coffee_shops c WHERE lower(c.name) = lower(v.column1) AND c.address = v.column2
